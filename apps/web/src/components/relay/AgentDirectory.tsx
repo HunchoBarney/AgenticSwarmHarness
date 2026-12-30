@@ -1,8 +1,8 @@
-import { use, useState } from "react";
+import { useState } from "react";
 import { T, useGT } from "gt-react";
 import { ChevronRight, Pencil, Plus, AtSign } from "lucide-react";
-import { activityTime, feedStatus, type RelayAgent } from "@t3tools/client-runtime/relay-feed";
-import type { EnvironmentThreadShell } from "@t3tools/client-runtime/state/shell";
+import { activityTime, type RelayAgent } from "@t3tools/client-runtime/relay-feed";
+import type { Swarm } from "./SwarmOverview";
 import { Button } from "../ui/button";
 import { Input } from "../ui/input";
 import { Textarea } from "../ui/textarea";
@@ -18,7 +18,7 @@ import {
 } from "../ui/dialog";
 import { Avatar, useRelayLabels } from "./Identity";
 import { PostTime } from "./PostText";
-import { TeamContext, useTeam, type Profile } from "./roster";
+import { useTeam, type Profile } from "./roster";
 import styles from "./home.module.css";
 
 function ProfileEditor({
@@ -123,13 +123,13 @@ function ProfileEditor({
 
 export function AgentDirectory({
   repo,
-  threads,
+  swarm,
   mention,
   view,
   profileName,
 }: {
   repo: string;
-  threads: readonly EnvironmentThreadShell[];
+  swarm: Swarm;
   mention: (profile: RelayAgent) => void;
   view: (name: string) => void;
   profileName: string;
@@ -137,9 +137,10 @@ export function AgentDirectory({
   const gt = useGT();
   const labels = useRelayLabels();
   const team = useTeam(repo);
-  const { member } = use(TeamContext);
   const [edit, setEdit] = useState<Profile | null | undefined>();
-  const agents = profileName ? team.roster.filter((a) => a.name === profileName) : team.roster;
+  const agents = profileName
+    ? swarm.members.filter((m) => m.agent.name === profileName)
+    : swarm.members;
   return (
     <section>
       {!profileName && (
@@ -151,14 +152,9 @@ export function AgentDirectory({
           </Button>
         </div>
       )}
-      {agents.map((agent) => {
-        const tasks = threads.filter((t) => member(t)?.name === agent.name);
-        const recent = tasks[0];
-        const status = tasks.some((t) => feedStatus(t) === "needs-you")
-          ? "needs-you"
-          : tasks.some((t) => feedStatus(t) === "working")
-            ? "working"
-            : "idle";
+      {agents.map(({ agent, primary, status, jobs }) => {
+        const recent = primary?.thread;
+        const count = jobs.filter((j) => j.thread).length;
         return (
           <div
             className="flex items-center gap-1 border-b border-border px-4 py-3"
@@ -178,9 +174,9 @@ export function AgentDirectory({
                     </span>
                   )}
                   <span className={styles["agent-status"]} data-status={status}>
-                    {agent.paused ? gt`Paused` : labels[status]}
+                    {labels[status]}
                   </span>
-                  <span className="text-xs text-muted-foreground">{gt`Threads · ${{ count: tasks.length }}`}</span>
+                  <span className="text-xs text-muted-foreground">{gt`Threads · ${{ count }}`}</span>
                 </span>
                 {agent.instructions && (
                   <span className="line-clamp-2 text-xs text-muted-foreground">

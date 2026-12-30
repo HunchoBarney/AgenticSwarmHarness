@@ -1,11 +1,17 @@
+import { sourceControlClients } from "@t3tools/client-runtime/source-control-clients";
+import { useServerConfigs } from "../../state/entities";
+import { pullRequestEnvironment } from "../../state/pullRequests";
+import { PullRequestChecksPopover } from "../pullRequest/PullRequestChecksPopover";
+import { pullRequestChecksState } from "../pullRequest/pullRequestPresentation";
 import { scopeThreadRef } from "@t3tools/client-runtime/environment";
 import { readComposerDraftPrompt, useComposerDraftStore } from "../../composerDraftStore";
 import { RelayThread } from "./RelayThread";
 import { PullRequestGlyph } from "../pullRequest/pullRequestIcons";
-import { use, lazy, Suspense, useState } from "react";
+import { lazy, Suspense } from "react";
 import { T, useGT } from "gt-react";
 import {
   FileCode2,
+  BookOpen,
   GitBranch,
   GitCommitHorizontal,
   MessageSquare,
@@ -15,12 +21,6 @@ import {
   ArrowDown,
   ChevronRight,
 } from "lucide-react";
-import {
-  assistant,
-  feedStatus,
-  readmeSummary,
-  activityTime,
-} from "@t3tools/client-runtime/relay-feed";
 import type {
   EnvironmentProject,
   EnvironmentThreadShell,
@@ -33,12 +33,11 @@ import { vcsEnvironment } from "../../state/vcs";
 import { reviewEnvironment } from "../../state/review";
 import { useFilesystemReadAccess } from "../../state/filesystem";
 import { useProjectFileQuery } from "../files/projectFilesQueryState";
-import { RelativeTime } from "../RelativeTime";
+import { SwarmOverview, type SwarmProps } from "./SwarmOverview";
 import { Button } from "../ui/button";
 import { ProjectFavicon } from "../ProjectFavicon";
 import { RepoInsights } from "./RepoInsights";
-import { TeamContext } from "./roster";
-import { Avatar, useRelayLabels } from "./Identity";
+import { ThreadDetailsMachineLoad } from "../chat/ThreadDetailsMachineLoad";
 import styles from "./home.module.css";
 
 const Files = lazy(() => import("./RepositoryViews").then((m) => ({ default: m.Files })));
@@ -53,14 +52,13 @@ export type Panel = {
   commit?: boolean | undefined;
 };
 
-type Props = {
+type Props = SwarmProps & {
   project: EnvironmentProject;
   threads: readonly EnvironmentThreadShell[];
   panel: Panel;
   show: (next: Panel) => void;
   close: () => void;
   ask: (path: string) => void;
-  allAgents: () => void;
 };
 
 function Stats({ added, removed }: { added: number; removed: number }) {
@@ -74,80 +72,22 @@ function Stats({ added, removed }: { added: number; removed: number }) {
   );
 }
 
-function Activity({ threads, show, allAgents }: Pick<Props, "threads" | "show" | "allAgents">) {
-  const labels = useRelayLabels();
-  const team = use(TeamContext);
-  const gt = useGT();
-  const [expanded, setExpanded] = useState(false);
-  const recent = threads
-    .filter((t) => team.member(t))
-    .toSorted((a, b) => {
-      const priority = (t: EnvironmentThreadShell) =>
-        feedStatus(t) === "needs-you" ? 0 : feedStatus(t) === "working" ? 1 : 2;
-      return priority(a) - priority(b);
-    });
-  const working = recent.filter((t) => feedStatus(t) === "working").length;
-  const review = recent.filter((t) => feedStatus(t) === "needs-you").length;
-  return (
-    <div className="p-3">
-      <div className="mb-1 flex items-center justify-between px-1">
-        <h2 className="font-semibold text-sm">
-          <T>Agent activity</T>
-        </h2>
-        <Button size="sm" variant="ghost" onClick={allAgents}>
-          <T>Agents</T>
-          <ChevronRight />
-        </Button>
-      </div>
-      <div className="mb-2 flex gap-4 px-1 text-xs text-muted-foreground">
-        <span className={styles["agent-status"]} data-status="working">
-          {working} {labels.working}
-        </span>
-        <span className={styles["agent-status"]} data-status="needs-you">
-          {review} {labels["needs-you"]}
-        </span>
-      </div>
-      {!recent.length && (
-        <p className="p-1 text-xs text-muted-foreground">
-          <T>Agent updates will appear here.</T>
-        </p>
-      )}
-      {recent.slice(0, expanded ? undefined : 8).map((thread) => {
-        const agent = team.member(thread);
-        const name = agent?.name ?? thread.runtime?.providerName ?? thread.providerInstanceId;
-        const title = agent ? thread.title.slice(name.length + 3) : thread.title;
-        const status = feedStatus(thread);
-        return (
-          <button
-            key={thread.id}
-            className={styles["activity-row"]}
-            onClick={() => show({ tab: "thread", thread: thread.id })}
-            aria-label={gt`Open side thread for ${{ name }}`}
-            aria-description={title}
-          >
-            <Avatar agent={agent ?? assistant} size={27} />
-            <span className="min-w-0 flex-1">
-              <span className="flex items-center gap-2">
-                <strong className="truncate">{name}</strong>
-                <span className={styles["agent-status"]} data-status={status}>
-                  {labels[status]}
-                </span>
-              </span>
-              <span className="block truncate text-xs text-muted-foreground">{title}</span>
-            </span>
-            <span className="self-start text-xs text-muted-foreground">
-              <RelativeTime timestamp={activityTime(thread)} />
-            </span>
-          </button>
-        );
-      })}
-      {!expanded && recent.length > 8 && (
-        <Button size="sm" variant="ghost" onClick={() => setExpanded(true)}>
-          <T>Show all</T>
-        </Button>
-      )}
-    </div>
-  );
+function Checks({ project, number }: Pick<Props, "project"> & { number: number }) {
+  const environmentId = project.environmentId;
+  const repository = sourceControlClients.repositorySelector(project.repositoryIdentity);
+  const supportsChecks =
+    useServerConfigs().get(environmentId)?.environment.capabilities.pullRequestChecks;
+  const checks = useEnvironmentQuery(
+    repository && supportsChecks
+      ? pullRequestEnvironment.checks({
+          environmentId,
+          input: { projectId: project.id, repository, number },
+        })
+      : null,
+  ).data?.checks;
+  const state = checks && pullRequestChecksState(checks);
+  if (!checks || !state) return null;
+  return <PullRequestChecksPopover checksState={state} checks={checks} variant="count" />;
 }
 
 function Summary({
@@ -159,7 +99,6 @@ function Summary({
   const gt = useGT();
   const filename = "README.md";
   const file = useProjectFileQuery(project.environmentId, project.workspaceRoot, filename);
-  const summary = readmeSummary(file.data?.contents ?? "");
   return (
     <div className="border-b border-border px-4 py-3">
       <div className="flex items-center gap-2">
@@ -170,6 +109,16 @@ function Summary({
         >
           {project.title}
         </h2>
+        {file.data && (
+          <Button
+            variant="ghost"
+            size="icon-sm"
+            aria-label={filename}
+            onClick={() => show({ tab: "files", path: filename })}
+          >
+            <BookOpen className="size-3.5" />
+          </Button>
+        )}
         <Button
           size="icon-sm"
           variant="ghost"
@@ -182,16 +131,8 @@ function Summary({
           <RefreshCw className="size-3.5" />
         </Button>
       </div>
-      {file.data && (
-        <button
-          className="mt-2 block text-start text-xs leading-relaxed text-muted-foreground hover:text-foreground"
-          onClick={() => show({ tab: "files", path: filename })}
-        >
-          {summary || filename}
-        </button>
-      )}
       {git?.isRepo && (
-        <div className="mt-3 flex flex-wrap items-center gap-x-3 gap-y-1 text-xs text-muted-foreground">
+        <div className="mt-1 flex flex-wrap items-center gap-x-3 gap-y-1 text-xs text-muted-foreground">
           <span className="flex min-w-0 items-center gap-1.5">
             <GitBranch size={14} className="shrink-0" />
             <span className="truncate">{git.refName ?? "HEAD"}</span>
@@ -214,6 +155,7 @@ function Summary({
               {git.behindCount}
             </span>
           )}
+          {git.pr?.state === "open" && <Checks project={project} number={git.pr.number} />}
           {git.pr && /^https?:\/\//i.test(git.pr.url) && (
             <a
               className="flex items-center gap-1 hover:underline"
@@ -237,7 +179,6 @@ function ChangedFiles({
   show,
   cwd,
 }: Pick<Props, "project" | "panel" | "show"> & { git: VcsStatusResult; cwd: string }) {
-  const overview = panel.tab === "overview";
   const commit = panel.commit && git.headSha ? git.headSha : null;
   const history = useEnvironmentQuery(
     commit
@@ -266,50 +207,32 @@ function ChangedFiles({
       )
     : git.workingTree;
   return (
-    <div className={overview ? "border-b border-border p-3" : "p-3"}>
-      {overview ? (
-        <button
-          className="mb-1 flex w-full items-center gap-1.5 p-1 text-sm hover:underline"
-          onClick={() => show({ tab: "changes" })}
+    <div className="p-3">
+      <div className="mb-2 flex flex-wrap items-center gap-1">
+        <Button
+          size="sm"
+          variant={commit ? "ghost" : "secondary"}
+          onClick={() => show({ tab: "changes", thread: panel.thread })}
         >
-          <strong>
-            <T>Changes</T>
-          </strong>
-          <span className="me-auto text-xs text-muted-foreground">
-            {git.workingTree.fileCount ?? fileList.length}
-          </span>
+          <T>Working tree</T>
+        </Button>
+        {git.headSha && (
+          <Button
+            size="sm"
+            variant={commit ? "secondary" : "ghost"}
+            onClick={() => show({ tab: "changes", thread: panel.thread, commit: true })}
+          >
+            <T>Latest commit</T>
+          </Button>
+        )}
+        <div className="ms-auto">
           <Stats added={stats.insertions} removed={stats.deletions} />
-          <ChevronRight size={14} className="text-muted-foreground" />
-        </button>
-      ) : (
-        <>
-          <div className="mb-2 flex flex-wrap items-center gap-1">
-            <Button
-              size="sm"
-              variant={commit ? "ghost" : "secondary"}
-              onClick={() => show({ tab: "changes", thread: panel.thread })}
-            >
-              <T>Working tree</T>
-            </Button>
-            {git.headSha && (
-              <Button
-                size="sm"
-                variant={commit ? "secondary" : "ghost"}
-                onClick={() => show({ tab: "changes", thread: panel.thread, commit: true })}
-              >
-                <T>Latest commit</T>
-              </Button>
-            )}
-            <div className="ms-auto">
-              <Stats added={stats.insertions} removed={stats.deletions} />
-            </div>
-          </div>
-          {commit && (
-            <div className="mb-2 px-1 text-xs text-muted-foreground">
-              <span className="font-mono">{commit.slice(0, 7)}</span> {snapshot?.commitSubject}
-            </div>
-          )}
-        </>
+        </div>
+      </div>
+      {commit && (
+        <div className="mb-2 px-1 text-xs text-muted-foreground">
+          <span className="font-mono">{commit.slice(0, 7)}</span> {snapshot?.commitSubject}
+        </div>
       )}
       {!fileList.length && (
         <div className="p-1 text-xs text-muted-foreground">
@@ -321,7 +244,7 @@ function ChangedFiles({
           )}
         </div>
       )}
-      {fileList.slice(0, overview ? 4 : undefined).map((file) => (
+      {fileList.map((file) => (
         <button
           className={styles["change-row"]}
           key={file.path}
@@ -336,11 +259,6 @@ function ChangedFiles({
           <Stats added={file.insertions} removed={file.deletions} />
         </button>
       ))}
-      {overview && fileList.length > 4 && (
-        <Button size="sm" variant="ghost" onClick={() => show({ tab: "changes" })}>
-          <T>Show all</T>
-        </Button>
-      )}
     </div>
   );
 }
@@ -484,17 +402,41 @@ export function Dashboard(props: Props) {
             {overview && (
               <>
                 <Summary project={project} git={git} show={show} refresh={status.refresh} />
+                <SwarmOverview {...props} />
+                <div className="empty:hidden border-b border-border px-2">
+                  <ThreadDetailsMachineLoad environmentId={environmentId} />
+                </div>
+                {git?.isRepo && (
+                  <Button
+                    variant="ghost"
+                    size="sm"
+                    className="my-1 mx-2 flex w-[calc(100%-1rem)] justify-start"
+                    onClick={() => show({ tab: "changes" })}
+                  >
+                    {count ? (
+                      <>
+                        <T>Changes</T> {count}
+                      </>
+                    ) : (
+                      <T>Working tree clean</T>
+                    )}
+                    <span className="ms-auto" />
+                    <Stats added={git.workingTree.insertions} removed={git.workingTree.deletions} />
+                    <ChevronRight className="text-muted-foreground" />
+                  </Button>
+                )}
                 <RepoInsights project={project} threads={threads} show={show} root={repo} />
               </>
             )}
             {git?.isRepo ? (
-              <ChangedFiles project={project} git={git} panel={panel} show={show} cwd={repo} />
+              !overview && (
+                <ChangedFiles project={project} git={git} panel={panel} show={show} cwd={repo} />
+              )
             ) : (
               <div className="p-4 text-xs text-muted-foreground">
                 {status.error ?? (status.isPending ? <T>Loading…</T> : <T>Not a Git repository</T>)}
               </div>
             )}
-            {overview && <Activity {...props} />}
           </div>
         )}
       </Suspense>

@@ -19,9 +19,13 @@ A local feed for your coding agents. Assign a task, inspect the change and reply
 
 ## Reviewing a repository on Home
 
-Choose a repository in the header. **Overview** shows its README introduction when available, the current branch, changes and recent agent work. Select the commit ID to inspect the latest commit. **Files** searches the checkout and opens source previews. **Changes** opens a file-by-file diff.
+Choose a repository in the header. **Overview** shows the main checkout. Select the book icon for its README or the commit ID for the latest commit. **Files** searches the checkout and opens source previews. **Changes** opens a file-by-file diff.
 
 Drag the right panel’s left edge to resize it. Double-click to reset. Keyboard users can focus the divider and use the arrow keys or Home. The panel overlays the feed on narrow windows.
+
+The agent grid counts each profile once, even when several tasks are running. Hover for the current task and model. Select an agent to open its thread or mention an agent with no history. Right-click for the profile, changes, or to pause future assignments. **Stop** interrupts that agent’s current work. Select a live status to filter Home. Expand an active task to see its lead, individual threads and changes in each checkout. The fraction counts threads whose latest turn completed.
+
+**Usage limits** shows the connected provider’s account windows and time to reset. T3’s Usage setting controls whether percentages show what is used or left. Select a row for full details. Missing readings appear as unavailable. Machine load is for the selected host.
 
 **Token usage** totals reported input and output across active and completed repository threads visible in Relay, including regular chats. Cached input is already part of input. Expand **By thread** for the breakdown. Missing counts are marked, and the link opens T3’s full Usage view. **Architecture** reads local folders and manifests. Expand a package to see the stack, entry point and package scripts when present. Script text is for inspection only.
 

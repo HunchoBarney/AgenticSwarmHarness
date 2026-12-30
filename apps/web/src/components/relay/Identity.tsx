@@ -1,6 +1,6 @@
 import styles from "./home.module.css";
 import { useGT } from "gt-react";
-import type { RelayAgent } from "@t3tools/client-runtime/relay-feed";
+import { relayAgents, type RelayAgent } from "@t3tools/client-runtime/relay-feed";
 
 export function RelayLogo() {
   return (
@@ -12,6 +12,18 @@ export function RelayLogo() {
 
 export function Avatar({ agent, size = 34 }: { agent: RelayAgent; size?: number }) {
   const { color, handle } = agent;
+  if (!relayAgents.some((a) => a.handle === handle)) {
+    const initials = handle.match(/\d{1,2}$/)?.[0] ?? handle.slice(0, 2).toUpperCase();
+    return (
+      <span
+        aria-hidden="true"
+        className={styles["custom-avatar"]}
+        style={{ background: color, width: size, height: size, fontSize: size * 0.44 }}
+      >
+        {initials}
+      </span>
+    );
+  }
   const wide = handle === "atlas" || handle === "ethan";
   return (
     <svg
@@ -73,6 +85,8 @@ export function useRelayLabels() {
     stopped: gt`Stopped`,
     offline: gt`Offline`,
     idle: gt`Idle`,
+    waiting: gt`Waiting`,
+    paused: gt`Paused`,
     Home: gt`Home`,
     Bookmarks: gt`Bookmarks`,
     Messages: gt`Messages`,

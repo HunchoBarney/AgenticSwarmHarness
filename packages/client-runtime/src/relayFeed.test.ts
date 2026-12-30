@@ -1,8 +1,9 @@
 import { describe, expect, it } from "vite-plus/test";
-import { MessageId, RunId, ThreadId } from "@t3tools/contracts/baseSchemas";
+import { EnvironmentId, MessageId, RunId, ThreadId } from "@t3tools/contracts/baseSchemas";
 import type { OrchestrationV2ConversationMessage } from "@t3tools/contracts/orchestrationV2";
 import {
   assignedAgent,
+  swarmOverview,
   availablePeers,
   completedUpdate,
   discussionTurn,
@@ -26,6 +27,7 @@ import {
   repoStack,
   packageDetails,
 } from "./relayFeed.ts";
+import { presentThreadShell } from "./state/models.ts";
 import { v2ThreadId, v2Now, v2ThreadShell } from "./state/orchestrationV2TestFixtures.ts";
 
 function message(role: "assistant" | "user", text: string): OrchestrationV2ConversationMessage {
@@ -403,4 +405,85 @@ it("counts reported child usage even if the main agent has no figures", () => {
       },
     ]),
   ).toMatchObject({ input: 501, output: 15, missing: 1 });
+});
+
+describe("Relay swarm overview", () => {
+  const roster = relayPeers.map((agent) => ({ ...agent, paused: agent.name === "Ember" }));
+  function shell(
+    id: string,
+    name: string,
+    status: "running" | "completed" | "failed" | "queued" = "running",
+  ) {
+    return presentThreadShell(EnvironmentId.make("local"), {
+      ...v2ThreadShell,
+      id: ThreadId.make(id),
+      title: name + " · Task",
+      latestRunId: RunId.make(id),
+      status,
+    });
+  }
+  function job(threadId: string, name: string, state: string) {
+    return {
+      name,
+      state,
+      threadId: ThreadId.make(threadId),
+      messageId: MessageId.make(threadId + state),
+    };
+  }
+  it("counts each member once, keeps every active thread and ignores private chats", () => {
+    const summary = swarmOverview(
+      roster,
+      [
+        shell("new", "Atlas"),
+        shell("old", "Atlas"),
+        shell("chat", "Maya"),
+        shell("queue", "Pixel", "queued"),
+        shell("done", "Scout", "completed"),
+        shell("error", "Scout", "failed"),
+      ],
+      [
+        {
+          root: "r",
+          key: "a",
+          lead: "Atlas",
+          workers: [job("new", "Atlas", "running"), job("queue", "Pixel", "starting")],
+        },
+        { root: "r", key: "peer-b", workers: [job("new", "Atlas", "running")] },
+      ],
+      (t) => (t.id === ThreadId.make("chat") ? undefined : assignedAgent(t.title)),
+    );
+    expect(summary.members.map((m) => m.status)).toEqual([
+      "waiting",
+      "working",
+      "idle",
+      "paused",
+      "idle",
+      "idle",
+      "idle",
+      "idle",
+    ]);
+    expect(summary.members[1]?.jobs.map((j) => j.id)).toEqual(["new", "old"]);
+    expect(summary.objectives.map((o) => [o.root, o.lead, o.jobs.length])).toEqual([
+      ["r", "Atlas", 2],
+    ]);
+  });
+  it("keeps approvals actionable, includes failed starts and drops superseded dispatches", () => {
+    const summary = swarmOverview(
+      roster,
+      [shell("busy", "Ember"), { ...shell("approval", "Ember"), hasPendingApprovals: true }],
+      [
+        {
+          root: "r",
+          key: "a",
+          workers: [job("busy", "Ember", "failed"), job("aborted", "Maya", "failed")],
+        },
+        { root: "r", key: "peer-b", workers: [job("busy", "Ember", "running")] },
+      ],
+      (t) => assignedAgent(t.title),
+    );
+    expect(summary.members[3]?.status).toBe("needs-you");
+    expect(summary.members[3]?.primary?.id).toBe("approval");
+    expect(summary.members[5]?.status).toBe("failed");
+    expect(summary.objectives[0]?.jobs.map((j) => j.status)).toEqual(["working", "failed"]);
+  });
 });

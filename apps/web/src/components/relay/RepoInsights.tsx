@@ -1,12 +1,19 @@
+import { useAtomValue } from "@effect/atom-react";
+import { resolveProvidersForCwd } from "@t3tools/client-runtime/providerSkills";
 import { Link } from "@tanstack/react-router";
 import { T, useGT } from "gt-react";
 import { ArrowUpRight, ChevronRight, FileCode2, Folder, RefreshCw } from "lucide-react";
-import { useState } from "react";
+import { useState, type ReactNode } from "react";
 import type {
   EnvironmentProject,
   EnvironmentThreadShell,
 } from "@t3tools/client-runtime/state/shell";
 import { activityTime, packageDetails, repoStack } from "@t3tools/client-runtime/relay-feed";
+import { useServerConfigs } from "../../state/entities";
+import { useClientSettings } from "../../hooks/useSettings";
+import { EMPTY_SERVER_PROVIDERS, serverEnvironment } from "../../state/server";
+import { openUsageLimits, ThreadDetailsUsage } from "../chat/ThreadDetailsUsage";
+import { Collapsible, CollapsiblePanel, CollapsibleTrigger } from "../ui/collapsible";
 import { useFilesystemReadAccess } from "../../state/filesystem";
 import { orchestrationEnvironment } from "../../state/orchestration";
 import { projectEnvironment } from "../../state/projects";
@@ -22,16 +29,64 @@ type Props = {
   root: string;
 };
 
-export function TokenUsage({
-  project,
-  threads,
-  show,
-  detail,
-}: Omit<Props, "root"> & { detail?: boolean }) {
+export function SubscriptionUsage({ project, threads }: Pick<Props, "project" | "threads">) {
   const gt = useGT();
-  const [refresh, setRefresh] = useState(0);
-  const recent = threads;
-  const ledger = useEnvironmentQuery(
+  const { environmentId, workspaceRoot } = project;
+  const providers = resolveProvidersForCwd(
+    useAtomValue(serverEnvironment.providersValueAtom(environmentId)) ?? EMPTY_SERVER_PROVIDERS,
+    workspaceRoot,
+  );
+  const sources = useServerConfigs().get(environmentId)?.usageLimitSources ?? [];
+  const showUsed = useClientSettings((settings) => settings.usageLimitsShowUsed);
+  return (
+    <section className="group/subscription border-b border-border pb-2">
+      <div className="flex items-center gap-1 px-4 pt-3">
+        <Link
+          to="/usage"
+          onClick={openUsageLimits}
+          className="flex items-center gap-1 text-sm font-semibold hover:underline"
+        >
+          <T>Usage limits</T>
+          <ArrowUpRight className="size-3.5 text-muted-foreground" />
+        </Link>
+        <span className="ms-auto hidden text-xs text-muted-foreground group-has-[[data-limit-window]]/subscription:block">
+          <T>Resets in</T> ·{" "}
+          {showUsed
+            ? gt({ context: "consumed usage" })`Used`
+            : gt({ context: "remaining usage" })`Left`}
+        </span>
+      </div>
+      <div>
+        {providers
+          .filter((p) => p.enabled && (p.usageLimits || sources.length))
+          .map((provider) => (
+            <ThreadDetailsUsage
+              key={provider.instanceId}
+              overview
+              environmentId={environmentId}
+              providerInstanceId={provider.instanceId}
+              cwd={workspaceRoot}
+              sources={sources}
+              model={
+                threads.find((t) => t.providerInstanceId === provider.instanceId)?.modelSelection
+                  .model ?? null
+              }
+            />
+          ))}
+        <p className="hidden px-4 pt-1.5 pb-1 text-xs text-muted-foreground only:block">
+          <T>Usage unavailable</T>
+        </p>
+      </div>
+    </section>
+  );
+}
+
+function useTokenLedger(
+  project: EnvironmentProject,
+  recent: readonly EnvironmentThreadShell[],
+  refresh: number,
+) {
+  return useEnvironmentQuery(
     recent.length
       ? orchestrationEnvironment.relayTokenUsage({
           environmentId: project.environmentId,
@@ -45,6 +100,33 @@ export function TokenUsage({
         })
       : null,
   );
+}
+
+export function ThreadTokens({
+  project,
+  thread,
+}: {
+  project: EnvironmentProject;
+  thread: EnvironmentThreadShell;
+}) {
+  const usage = useTokenLedger(project, [thread], 0).data?.[0];
+  return usage?.reported ? (
+    <span>
+      <T>Token usage</T> · {(usage.input + usage.output).toLocaleString()}
+    </span>
+  ) : null;
+}
+
+export function TokenUsage({
+  project,
+  threads,
+  show,
+  detail,
+}: Omit<Props, "root"> & { detail?: boolean }) {
+  const gt = useGT();
+  const [refresh, setRefresh] = useState(0);
+  const recent = threads;
+  const ledger = useTokenLedger(project, recent, refresh);
   const usage = ledger.data ?? [];
   const sum = (field: "input" | "output" | "cached" | "reported") =>
     usage.reduce((total, u) => total + (u?.[field] ?? 0), 0);
@@ -58,7 +140,7 @@ export function TokenUsage({
           to="/usage"
           className="flex items-center gap-1 font-medium text-foreground hover:underline"
         >
-          <T>Token usage</T>
+          {detail ? <T>Token usage</T> : <T>Usage</T>}
           <ArrowUpRight className="size-3" />
         </Link>
         <span className="ms-auto text-muted-foreground">{gt`Threads · ${{ count }}`}</span>
@@ -210,9 +292,9 @@ function Directory({
     <>
       {!depth && (
         <div className="mb-1 flex items-center justify-between">
-          <h3 className="font-medium">
-            <T>Architecture</T>
-          </h3>
+          <span className="truncate" dir="auto">
+            {project.title}
+          </span>
           <Button
             size="icon-xs"
             variant="ghost"
@@ -308,15 +390,33 @@ function Directory({
     </>
   );
 }
+function Detail({ label, children }: { label: string; children: ReactNode }) {
+  return (
+    <div className="border-t border-border">
+      <Collapsible>
+        <CollapsibleTrigger className="group flex w-full items-center gap-1.5 px-4 py-3 text-xs font-medium text-muted-foreground hover:text-foreground">
+          <ChevronRight className="size-3.5 group-aria-expanded:rotate-90 rtl:rotate-180" />
+          {label}
+        </CollapsibleTrigger>
+        <CollapsiblePanel className="-mt-2">{children}</CollapsiblePanel>
+      </Collapsible>
+    </div>
+  );
+}
 export function RepoInsights(props: Props) {
+  const gt = useGT();
   const access = useFilesystemReadAccess(props.project.environmentId);
   return (
     <>
-      <TokenUsage {...props} />
+      <Detail label={gt`Token usage`}>
+        <TokenUsage {...props} />
+      </Detail>
       {access.canReadFiles && (
-        <section className="border-b border-border px-4 py-3 text-xs">
-          <Directory {...props} key={props.root} path="" depth={0} />
-        </section>
+        <Detail label={gt`Architecture`}>
+          <section className="px-4 py-3 text-xs">
+            <Directory {...props} key={props.root} path="" depth={0} />
+          </section>
+        </Detail>
       )}
     </>
   );

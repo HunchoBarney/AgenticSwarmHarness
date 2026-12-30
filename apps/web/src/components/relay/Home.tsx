@@ -26,6 +26,8 @@ import {
 } from "lucide-react";
 import {
   activityTime,
+  swarmOverview,
+  type SwarmStatus,
   assignedAgent,
   feedStatus,
   feedConversations,
@@ -113,6 +115,13 @@ export function RelayHome() {
   const [view, setView] = useState<View>("Home");
   const [agentName, setAgentName] = useState("");
   const [query, setQuery] = useState("");
+  const [focus, setFocus] = useState<{
+    repo: string;
+    title: string;
+    include: string;
+    status?: SwarmStatus;
+  } | null>(null);
+  const focused = focus?.repo === repo && view === "Home" ? focus : null;
   const [limit, setLimit] = useState(20);
   const [saved, setSaved] = useLocalStorage("relay.bookmarks.v1", [], bookmarkSchema);
 
@@ -125,7 +134,7 @@ export function RelayHome() {
     repo,
     query.trim(),
     limit,
-    view === "Bookmarks" ? topics.join(",") : "",
+    view === "Bookmarks" ? topics.join(",") : (focused?.include ?? ""),
     view === "needs-you",
   );
   const identities = new Map(
@@ -188,6 +197,18 @@ export function RelayHome() {
         (t.latestRun || t.visibleItemCount || t.hasPendingUserInput || t.hasPendingApprovals),
     )
     .sort((a, b) => Date.parse(activityTime(b)) - Date.parse(activityTime(a)));
+  const swarm = swarmOverview(team.roster, threads, board.data.tasks, agentOf);
+  const matches = focused?.status
+    ? swarm.members.flatMap((m) =>
+        m.status === focused.status ? m.jobs.filter((j) => j.status === focused.status) : [],
+      )
+    : [];
+  const matchingThreads = new Set(matches.map((j) => j.id));
+  const roots = !focused
+    ? null
+    : focused.status
+      ? new Set(matches.flatMap((j) => (j.root ? [j.root] : [])))
+      : new Set([focused.include]);
   const chatting = view === "Messages" && chat?.repo === repo && !!current;
   const selectedChat = chatting && threads.find((t) => t.id === chat?.id);
   const needs = alerts.length + threads.filter((t) => feedStatus(t) === "needs-you").length;
@@ -196,6 +217,7 @@ export function RelayHome() {
     const agent = agentOf(t);
     if ((view === "Home" || view === "Agents") && (board.loading || boardThreads.has(t.id)))
       return false;
+    if (focused && !matchingThreads.has(t.id)) return false;
     if (view === "Messages" && agent) return false;
     if ((view === "Home" || view === "Agents") && !agent) return false;
     if (view === "Bookmarks" && !saved.includes(keyOf(t))) return false;
@@ -227,6 +249,7 @@ export function RelayHome() {
       closePanel();
     if (next === "needs-you") markSeen(board.data.mentions);
     setView(next);
+    setFocus(null);
     setAgentName(name);
     setSearching(false);
     setQuery("");
@@ -275,7 +298,7 @@ export function RelayHome() {
       />
     );
   }
-  const hasFilters = Boolean(agentName || search);
+  const hasFilters = Boolean(agentName || search || focused);
   const home = view === "Home";
   const timeline = home ? feedConversations(entries, links) : entries.map((t) => [t]);
   return (
@@ -539,7 +562,9 @@ export function RelayHome() {
                     </div>
                     {hasFilters && view !== "Agents" && (
                       <div className={styles["relay-filter"]}>
-                        <span>{[agentName, query].filter(Boolean).join(" · ")}</span>
+                        <span>
+                          {[focused?.title, agentName, query].filter(Boolean).join(" · ")}
+                        </span>
                         <button className={styles["relay-text-button"]} onClick={() => show(view)}>
                           <T>Clear</T>
                         </button>
@@ -565,7 +590,7 @@ export function RelayHome() {
                               ? new Set(topics)
                               : view === "needs-you"
                                 ? questions
-                                : null
+                                : roots
                           }
                           key={"board:" + repo}
                           saved={saved}
@@ -588,13 +613,13 @@ export function RelayHome() {
                       <AgentDirectory
                         key={"agents:" + repo}
                         repo={repo}
-                        threads={threads}
+                        swarm={swarm}
                         profileName={agentName}
                         mention={setComposer}
                         view={(name) => show("Agents", name)}
                       />
                     )}
-                    {(((home && board.data.messages.length > 0) ||
+                    {(((home && board.data.messages.some((m) => !roots || roots.has(m.root))) ||
                       (view === "needs-you" && questions.size > 0) ||
                       (view === "Agents" && !!agentName)) &&
                       !entries.length) ||
@@ -659,7 +684,10 @@ export function RelayHome() {
                     )}
                     {(view !== "Agents" || agentName) &&
                       (timeline.length > limit ||
-                        (board.data.more && view !== "Messages" && view !== "Bookmarks")) && (
+                        (!focused &&
+                          board.data.more &&
+                          view !== "Messages" &&
+                          view !== "Bookmarks")) && (
                         <button
                           className={styles["load-more"]}
                           onClick={() => setLimit(limit + 20)}
@@ -681,6 +709,19 @@ export function RelayHome() {
                     show={reveal}
                     close={closePanel}
                     ask={setComposer}
+                    swarm={swarm}
+                    board={board.data}
+                    filtered={focused?.status}
+                    mentions={alerts.length}
+                    notifications={() => show("needs-you")}
+                    mention={setComposer}
+                    profile={(name) => show("Agents", name)}
+                    update={team.update}
+                    focus={(title, include, status) => {
+                      show("Home");
+                      if (!status || status !== focused?.status)
+                        setFocus({ repo, title, include, ...(status ? { status } : {}) });
+                    }}
                     allAgents={() => {
                       show("Agents");
                       closePanel();

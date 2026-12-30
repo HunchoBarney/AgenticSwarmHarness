@@ -662,3 +662,126 @@ export function packageDetails(manifest: string) {
   }
   return details;
 }
+
+type BoardWorker = {
+  readonly name: string;
+  readonly threadId: ThreadId;
+  readonly messageId: MessageId;
+  readonly state?: string | undefined;
+};
+type BoardTask = {
+  readonly root: string;
+  readonly key: string;
+  readonly lead?: string | undefined;
+  readonly workers: readonly BoardWorker[];
+};
+export type SwarmStatus =
+  | "working"
+  | "waiting"
+  | "needs-you"
+  | "failed"
+  | "limited"
+  | "offline"
+  | "idle"
+  | "paused";
+export type SwarmJob = {
+  id: ThreadId;
+  name: string;
+  status: SwarmStatus;
+  thread: EnvironmentThreadShell | undefined;
+  worker: BoardWorker | undefined;
+  root: string | undefined;
+};
+
+function jobStatus(
+  thread: EnvironmentThreadShell | undefined,
+  worker: BoardWorker | undefined,
+): SwarmStatus {
+  const status = thread && feedStatus(thread);
+  if (status === "needs-you") return status;
+  if (worker?.state === "failed") return "failed";
+  if (worker?.state === "stopping" || worker?.state === "starting") return "waiting";
+  if (!thread) return worker?.state === "running" ? "working" : "idle";
+  if (status === "working") {
+    if (
+      thread.runtime?.status === "idle" &&
+      thread.latestRun?.completedAt &&
+      !thread.pendingBackgroundTasks?.length
+    )
+      return "idle";
+    return thread.blockedOnThreadWait ||
+      ["queued", "waiting", "idle"].includes(thread.runtime?.status ?? "")
+      ? "waiting"
+      : "working";
+  }
+  if (status === "limited" || status === "offline" || status === "failed") return status;
+  return "idle";
+}
+
+export function swarmOverview<A extends RelayAgent & { readonly paused: boolean }>(
+  roster: readonly A[],
+  // Home already orders the repository's unarchived threads by last activity.
+  threads: readonly EnvironmentThreadShell[],
+  tasks: readonly BoardTask[],
+  member: (thread: EnvironmentThreadShell) => RelayAgent | undefined,
+) {
+  const assignments = new Map<ThreadId, { worker: BoardWorker; root: string }>();
+  const leads = new Map<string, string>();
+  for (const task of tasks) {
+    if (task.lead && !task.key.startsWith("peer-")) leads.set(task.root, task.lead);
+    for (const worker of task.workers)
+      assignments.set(worker.threadId, { worker, root: task.root });
+  }
+  const byName = new Map<string, SwarmJob[]>();
+  const byRoot = new Map<string, SwarmJob[]>();
+  function add(id: ThreadId, name: string, thread?: EnvironmentThreadShell) {
+    const assignment = assignments.get(id);
+    const worker = assignment?.worker;
+    const root = assignment?.root;
+    const status = jobStatus(thread, worker);
+    const job = { id, name, thread, worker, root, status };
+    const jobs = byName.get(name) ?? [];
+    jobs.push(job);
+    byName.set(name, jobs);
+    if (root) {
+      const peers = byRoot.get(root) ?? [];
+      peers.push(job);
+      byRoot.set(root, peers);
+    }
+    assignments.delete(id);
+  }
+  for (const t of threads) {
+    const agent = member(t);
+    if (agent) add(t.id, agent.name, t);
+  }
+  // Dispatches may be visible before T3 creates their thread, or fail before it exists.
+  for (const [id, { worker }] of assignments) {
+    if (["starting", "running", "stopping", "failed"].includes(worker.state ?? ""))
+      add(id, worker.name);
+  }
+  const members = roster.map((agent) => {
+    const jobs = byName.get(agent.name) ?? [];
+    const live =
+      jobs.find((j) => j.status === "needs-you") ??
+      jobs.find((j) => j.status === "working") ??
+      jobs.find((j) => j.status === "waiting");
+    const primary = live ?? jobs[0];
+    const status: SwarmStatus = !live && agent.paused ? "paused" : (primary?.status ?? "idle");
+    return { agent, primary, status, jobs };
+  });
+  const objectives = Array.from(byRoot, ([root, jobs]) => ({
+    root,
+    lead: leads.get(root),
+    jobs,
+  })).filter((o) =>
+    o.jobs.some(
+      (j) =>
+        j.status === "working" ||
+        j.status === "waiting" ||
+        j.status === "needs-you" ||
+        j.status === "limited" ||
+        j.status === "offline",
+    ),
+  );
+  return { members, objectives };
+}

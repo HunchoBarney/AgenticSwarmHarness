@@ -82,7 +82,7 @@ function limitTone(left: number, ahead: boolean): UsageTone {
   return null;
 }
 
-function openUsageLimits() {
+export function openUsageLimits() {
   saveUsagePagePreferences({ ...readUsagePagePreferences(), metric: "limits" });
 }
 
@@ -92,9 +92,11 @@ export function ThreadDetailsUsage({
   model,
   sources,
   cwd,
+  overview = false,
 }: Omit<ThreadDetailsUsageInput, "contextWindow"> & {
   readonly environmentId: EnvironmentId;
   readonly cwd: string | null;
+  readonly overview?: boolean;
 }) {
   const gt = useGT();
   const m = useMessages();
@@ -142,7 +144,7 @@ export function ThreadDetailsUsage({
     return { key, group, limits, weeklyLimits };
   });
   const [saved, setCollapsed] = useLocalStorage(
-    `t3code:thread-details:collapsed-limits:${JSON.stringify([environmentId, providerInstanceId])}`,
+    `${overview ? "relay:overview" : "t3code:thread-details"}:collapsed-limits:${JSON.stringify([environmentId, providerInstanceId])}`,
     {},
     CollapsedLimitGroups,
   );
@@ -159,7 +161,7 @@ export function ThreadDetailsUsage({
 
   return (
     <ThreadDetailsSection
-      headingId="thread-details-usage-heading"
+      headingId={overview ? `relay-usage-${providerInstanceId}` : "thread-details-usage-heading"}
       title={gt`Usage limits`}
       showHeading={false}
       data-thread-details-compact-rows={
@@ -178,7 +180,13 @@ export function ThreadDetailsUsage({
           />
         ) : notice && quotas.length === 0 ? (
           <UsageRow
-            label={gt({ context: "usage limits row label" })`Limits`}
+            label={
+              overview && provider
+                ? provider.displayName?.trim() ||
+                  providerClients.get(provider.driver)?.label ||
+                  provider.driver
+                : gt({ context: "usage limits row label" })`Limits`
+            }
             fill={null}
             tone={null}
             value={gt`Unavailable`}
@@ -200,7 +208,7 @@ export function ThreadDetailsUsage({
           return (
             <Collapsible
               key={key}
-              open={!(collapsed[key] ?? Boolean(weekly))}
+              open={!(collapsed[key] ?? (!overview && Boolean(weekly)))}
               onOpenChange={(open) =>
                 setCollapsed((current) => ({ ...collapsedGroups(current), [key]: !open }))
               }
@@ -274,7 +282,7 @@ export function ThreadDetailsUsage({
                 <div className="mx-px flex flex-wrap gap-x-3 gap-y-1 px-2.5 pt-0.5">
                   {limits.flatMap(({ key, reading }) => {
                     const { weeklyMembers } = reading;
-                    const props = { anchor: limitsRef, now, showUsed, accountLabel };
+                    const props = { anchor: limitsRef, now, showUsed, accountLabel, overview };
                     if (!weeklyMembers) {
                       return <LimitRow key={key} {...props} reading={reading} />;
                     }
@@ -482,6 +490,7 @@ function LimitRow({
   anchor,
   reading,
   member,
+  overview,
   now,
   accountLabel,
   showUsed,
@@ -489,6 +498,7 @@ function LimitRow({
   readonly anchor: RefObject<HTMLDivElement | null>;
   readonly reading: ReturnType<typeof limitReading>;
   readonly member?: LimitPoolMember;
+  readonly overview: boolean;
   readonly now: number;
   readonly accountLabel: string | undefined;
   readonly showUsed: boolean;
@@ -536,7 +546,8 @@ function LimitRow({
       ? gt`${{ label: window.label }}: ${{ left }}% left across ${{ accounts }} accounts`
       : gt`${{ label: window.label }}: ${{ left }}% left`;
   const ariaValue = showUsed ? gt`${{ used: displayed }}% used` : gt`${{ left }}% left`;
-  const wide = member !== undefined || window.label.length > 9 || window.label.includes("·");
+  const wide =
+    overview || member !== undefined || window.label.length > 9 || window.label.includes("·");
   return (
     <Tooltip>
       <TooltipTrigger
@@ -544,6 +555,7 @@ function LimitRow({
           <Link
             to="/usage"
             onClick={openUsageLimits}
+            data-limit-window={overview || undefined}
             // A description is only read on focus, so NVDA browse mode would skip these details.
             aria-label={[
               accounts > 1 ? title : gt`${{ label: window.label }}: ${{ value: ariaValue }}`,
@@ -594,6 +606,9 @@ function LimitRow({
             tone && "light:brightness-85",
           )}
         >
+          {overview && reset && (
+            <span className="me-2 font-normal text-muted-foreground">{reset.duration}</span>
+          )}
           {ahead ? <TrendingUpIcon className="size-3" aria-hidden /> : null}
           {displayed}%
         </span>

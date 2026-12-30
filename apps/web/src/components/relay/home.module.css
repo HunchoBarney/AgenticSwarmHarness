@@ -281,21 +281,16 @@
   min-width: 0;
   overflow-x: hidden;
 }
-.activity-row,
 .change-row {
   display: flex;
   align-items: center;
   width: 100%;
   gap: 0.5rem;
-  padding: 0.55rem 0.375rem;
+  padding: 0.35rem 0.375rem;
   text-align: start;
   border-radius: var(--control-radius);
   font-size: 0.8125rem;
 }
-.change-row {
-  padding-block: 0.35rem;
-}
-.activity-row:hover,
 .change-row:hover {
   background: var(--accent);
   color: var(--accent-foreground);
@@ -345,7 +340,6 @@
   font-size: 0.75rem;
   color: var(--muted-foreground);
 }
-.activity-row .agent-status,
 .relay-conversation > svg:last-child {
   flex: none;
   margin-inline-start: auto;
@@ -765,4 +759,68 @@
 .relay-dialog .mention-list {
   position: static;
   margin: 0 0.75rem 0.5rem;
+}
+
+.custom-avatar {
+  color: #13141c;
+  border-radius: 50%;
+  display: inline-grid;
+  place-items: center;
+  flex: none;
+  font-weight: 600;
+  letter-spacing: -0.025em;
+}
+.agent-cell {
+  display: grid;
+  place-items: center;
+  justify-self: center;
+  position: relative;
+  width: min(100%, 2rem);
+  min-height: 2rem;
+  border-radius: var(--radius);
+  cursor: pointer;
+}
+.agent-cell:hover,
+.agent-cell:focus-visible {
+  background: var(--accent);
+}
+.agent-cell[data-status="idle"] > :is(svg, .custom-avatar) {
+  opacity: 0.7;
+}
+.agent-cell[data-status="paused"] > :is(svg, .custom-avatar) {
+  opacity: 0.45;
+  filter: grayscale(1);
+}
+.agent-cell[data-muted="true"] {
+  opacity: 0.35;
+}
+.agent-cell::before {
+  content: "";
+  position: absolute;
+  z-index: 1;
+  bottom: 1px;
+  inset-inline-end: 1px;
+  width: 0.65rem;
+  height: 0.65rem;
+  border: 2px solid var(--background);
+  border-radius: 50%;
+  background: var(--icon-muted);
+}
+.relay-home [data-status="waiting"]::before {
+  background: var(--primary);
+}
+.relay-home [data-status="offline"]::before,
+.relay-home [data-status="limited"]::before {
+  background: var(--error);
+}
+.agent-status[aria-pressed="true"],
+button.agent-status:hover {
+  color: var(--foreground);
+  text-decoration: underline;
+  text-underline-offset: 0.2rem;
+}
+.relay-filter > span {
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
 }
