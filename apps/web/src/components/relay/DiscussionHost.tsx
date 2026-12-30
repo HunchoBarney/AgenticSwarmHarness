@@ -12,7 +12,6 @@ import {
   feedStatus,
   nextSpeaker,
   readTask,
-  relayAgents,
 } from "@t3tools/client-runtime/relay-feed";
 import { useConnectedEnvironmentIds } from "../../state/environments";
 import { useQuietThreadShell, useThreadProjection } from "../../state/entities";
@@ -20,12 +19,13 @@ import { useLocalStorage, writeLocalStorageValue } from "../../hooks/useLocalSto
 import { newMessageId, newThreadId, randomUUID } from "../../lib/utils";
 import { useOrchestrationCommand } from "../../state/use-orchestration-command";
 import { startComposerTurn } from "../../state/threads";
+import { readTeam, useTeam } from "./roster";
 import { toastManager } from "../ui/toast";
 
 // Only routing identifiers live here. Requests, attachments, results, approvals
 // and usage stay in the corresponding T3 threads.
 const key = "relay.discussions.v1";
-const Name = Schema.Literals(relayAgents.map((a) => a.name));
+const Name = Schema.String;
 const Pending = Schema.Struct({
   groupId: Schema.String,
   mode: RuntimeMode,
@@ -101,8 +101,11 @@ export function useStartDiscussion() {
     const groupId = previous?.groupId ?? parent?.groupId ?? "relay-" + randomUUID();
     const threadId = resume ?? newThreadId();
     const messageId = newMessageId();
+    const repo = scopedProjectKey({ environmentId, projectId: task.checkout.projectId });
+    const project = readTeam(repo);
     const input = discussionTurn({
       ...task,
+      project,
       threadId,
       messageId,
       groupId,
@@ -112,7 +115,6 @@ export function useStartDiscussion() {
     const result = await start({ environmentId, input });
     const from = previous?.threadId ?? parent?.id;
     if (result._tag !== "Failure" && from && from !== threadId) {
-      const repo = scopedProjectKey({ environmentId, projectId: task.checkout.projectId });
       writeLocalStorageValue(
         linkKey(repo),
         (links) => ({
@@ -152,7 +154,8 @@ function DiscussionWatcher({ entry }: { entry: Pending }) {
   const data = useThreadProjection(ref)?.projection;
   const launch = useStartDiscussion();
   const result = data ? completedUpdate(data, messageId) : "wait";
-  const next = typeof result === "object" ? nextSpeaker(room, result.update) : null;
+  const team = useTeam(scopedProjectKey({ environmentId, projectId }));
+  const next = typeof result === "object" ? nextSpeaker(room, result.update, team.agents) : null;
   const returning = entry.previous.find((p) => p.name === next?.speaker);
   const prior = useQuietThreadShell(
     returning ? scopeThreadRef(environmentId, returning.threadId) : null,

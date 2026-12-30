@@ -2,7 +2,7 @@ import * as DateTime from "effect/DateTime";
 import styles from "./home.module.css";
 import { T, useGT } from "gt-react";
 import { Link } from "@tanstack/react-router";
-import { useEffect, useRef, useState } from "react";
+import { use, useEffect, useRef, useState } from "react";
 import {
   BadgeCheck,
   Bookmark,
@@ -14,7 +14,6 @@ import {
   GitBranch,
   MessageCircle,
   PanelRightOpen,
-  Send,
   X,
 } from "lucide-react";
 import { scopeThreadRef } from "@t3tools/client-runtime/environment";
@@ -45,7 +44,10 @@ import { PullRequestGlyph } from "../pullRequest/pullRequestIcons";
 import { PostText, PostTime } from "./PostText";
 import { Menu, MenuPopup, MenuItem, MenuSeparator, MenuTrigger } from "../ui/menu";
 import { SharedTooltipTrigger } from "../ui/shared-tooltip";
+import { TeamContext } from "./roster";
 import { Button } from "../ui/button";
+import { ComposerSurface, composerMainSurfaceClassName } from "../chat/ComposerSurface";
+import { ComposerPrimaryActions } from "../chat/ComposerPrimaryActions";
 import { ReplyTools, useComposerChoices } from "./ComposerTools";
 import type { SideDraft } from "./Dashboard";
 import { MentionInput } from "./MentionInput";
@@ -120,7 +122,8 @@ export function Post(props: CardProps) {
     reportFailure: false,
   });
   const start = useOrchestrationCommand(startComposerTurn, { reportFailure: false });
-  const agent = assignedAgent(thread.title);
+  const team = use(TeamContext);
+  const agent = assignedAgent(thread.title, team.history);
   const name = agent?.name || thread.runtime?.providerName || thread.providerInstanceId;
   const title = agent ? thread.title.slice(agent.name.length + 3) : thread.title;
   const state = feedStatus(thread);
@@ -164,13 +167,22 @@ export function Post(props: CardProps) {
   );
   const original = projection?.messages.find((m) => m.role === "user" && !m.senderThreadId);
   const shared = original && agent ? readTask(original.text) : null;
-  const allowMentions = !simple && (!props.conversation || !!props.side);
-  const addressed = allowMentions ? relayMentions(draft) : [];
+  const allowMentions = !!agent && !simple && (!props.conversation || !!props.side);
+  const addressed = allowMentions ? relayMentions(draft, team.agents) : [];
+  const pausedMention =
+    allowMentions &&
+    relayMentions(draft, team.history).some(
+      (recipient) => recipient !== agent?.name && !team.agents.some((a) => a.name === recipient),
+    );
   const peerReply = addressed.some((recipient) => recipient !== agent?.name);
   const waitForPeers = peerReply && (!!exchange || working);
   const link = { to: "/$environmentId/$threadId", params: { environmentId, threadId } } as const;
   async function send(value: string) {
     if (busy.current || !online || review || !value.trim()) return;
+    if (pausedMention) {
+      setError(gt`Enable this agent or choose an available agent in Agents.`);
+      return;
+    }
     if (waitForPeers) {
       setError(gt`Wait for the current turn to finish before inviting another agent.`);
       return;
@@ -196,7 +208,7 @@ export function Post(props: CardProps) {
             ? await startPeer({
                 environmentId,
                 parent: { id: thread.id, groupId: props.groupId },
-                room: openDiscussion(value, []),
+                room: openDiscussion(value, [], team.agents),
                 resume: addressed[0] === agent?.name ? threadId : undefined,
                 request: value,
                 checkout: { ...thread, runtimeMode, modelSelection },
@@ -545,47 +557,60 @@ export function Post(props: CardProps) {
             void send(draft);
           }}
         >
-          <MentionInput
-            mentions={allowMentions}
-            rows={1}
-            ref={input}
-            value={draft}
-            placeholder={gt`Reply to ${{ name }}…`}
-            aria-label={gt`Reply to ${{ name }}`}
-            disabled={pending}
-            onValue={setDraft}
-            onKeyDown={(e) => {
-              if (e.key === "Escape" && !props.conversation) setWriting(false);
-              if (e.key === "Enter" && !e.shiftKey && !e.nativeEvent.isComposing) {
-                e.preventDefault();
-                void send(draft);
-              }
-            }}
-          />
-          <div className="flex items-center justify-between gap-2">
-            {!simple && (
-              <ReplyTools
-                project={props.repository}
-                thread={thread}
-                choices={choices}
-                change={change}
-                prompt={draft}
-                edit={setDraft}
-                busy={pending}
-              />
-            )}
-            <Button
-              type="submit"
-              size="icon-sm"
-              variant="ghost"
-              className="ms-auto"
-              aria-description={working ? gt`Queue follow-up` : undefined}
-              aria-label={gt`Send reply`}
-              disabled={pending || !draft.trim()}
-            >
-              <Send size={16} />
-            </Button>
-          </div>
+          <ComposerSurface.Shell>
+            <ComposerSurface.Host>
+              <div className={composerMainSurfaceClassName()}>
+                <MentionInput
+                  mentions={allowMentions}
+                  rows={1}
+                  ref={input}
+                  value={draft}
+                  placeholder={gt`Reply to ${{ name }}…`}
+                  aria-label={gt`Reply to ${{ name }}`}
+                  disabled={pending}
+                  onValue={setDraft}
+                  onKeyDown={(e) => {
+                    if (e.key === "Escape" && !props.conversation) setWriting(false);
+                    if (e.key === "Enter" && !e.shiftKey && !e.nativeEvent.isComposing) {
+                      e.preventDefault();
+                      void send(draft);
+                    }
+                  }}
+                />
+                <div className="flex items-center justify-between gap-2 px-2 pb-2">
+                  {!simple && (
+                    <ReplyTools
+                      project={props.repository}
+                      thread={thread}
+                      choices={choices}
+                      change={change}
+                      prompt={draft}
+                      edit={setDraft}
+                      busy={pending}
+                    />
+                  )}
+                  <div className="ms-auto">
+                    <ComposerPrimaryActions
+                      compact={false}
+                      canOperateThread={online}
+                      pendingAction={null}
+                      isRunning={false}
+                      canInterrupt={false}
+                      isSendBusy={pending}
+                      isSendHeld={false}
+                      sendDisabledReason={null}
+                      isEnvironmentUnavailable={!online}
+                      isPreparingWorktree={false}
+                      hasSendableContent={!!draft.trim()}
+                      hideCompactToggle
+                      onPreviousPendingQuestion={() => {}}
+                      onInterrupt={() => {}}
+                    />
+                  </div>
+                </div>
+              </div>
+            </ComposerSurface.Host>
+          </ComposerSurface.Shell>
         </form>
       )}
     </article>

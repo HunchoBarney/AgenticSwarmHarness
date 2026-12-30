@@ -1,0 +1,64 @@
+import { createContext } from "react";
+import * as Schema from "effect/Schema";
+import { assistant, relayPeers, type RelayAgent } from "@t3tools/client-runtime/relay-feed";
+import { readLocalStorageValue, useLocalStorage } from "../../hooks/useLocalStorage";
+
+const Profile = Schema.Struct({
+  name: Schema.String,
+  instructions: Schema.String,
+  paused: Schema.Boolean,
+});
+export type Profile = typeof Profile.Type;
+const Preferences = Schema.Struct({
+  profiles: Schema.Array(Profile),
+  notes: Schema.String,
+  shareNotes: Schema.Boolean,
+});
+const defaults: typeof Preferences.Type = { profiles: [], notes: "", shareNotes: false };
+const preferencesKey = (repo: string) => "relay.project.v1." + repo;
+
+function resolveTeam(data: typeof Preferences.Type) {
+  const profiles: Profile[] = relayPeers.map(({ name }) => ({
+    name,
+    instructions: "",
+    paused: false,
+  }));
+  for (const profile of data.profiles) {
+    const i = profiles.findIndex((p) => p.name === profile.name);
+    if (i === -1) profiles.push(profile);
+    else profiles[i] = profile;
+  }
+  const roster = profiles.map((p, i) => ({
+    ...p,
+    handle: p.name.toLowerCase(),
+    color: relayPeers[i % relayPeers.length]!.color,
+  }));
+  return {
+    roster,
+    // Keep paused profiles and old Assistant threads identifiable in history.
+    history: [...roster, assistant] as readonly RelayAgent[],
+    agents: roster.filter((p) => !p.paused),
+    memory: data.shareNotes ? data.notes.trim() : "",
+  };
+}
+export const TeamContext = createContext(resolveTeam(defaults));
+
+export function readTeam(repo: string) {
+  return resolveTeam(readLocalStorageValue(preferencesKey(repo), defaults, Preferences));
+}
+export function useTeam(repo: string) {
+  const [data, save] = useLocalStorage(preferencesKey(repo), defaults, Preferences);
+  return {
+    ...resolveTeam(data),
+    data,
+    update(profile: Profile) {
+      save((old) => ({
+        ...old,
+        profiles: [...old.profiles.filter((p) => p.name !== profile.name), profile],
+      }));
+    },
+    saveNotes(notes: string, shareNotes: boolean) {
+      save((old) => ({ ...old, notes, shareNotes }));
+    },
+  };
+}

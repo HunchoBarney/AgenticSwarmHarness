@@ -1,5 +1,5 @@
 import { PullRequestGlyph } from "../pullRequest/pullRequestIcons";
-import { lazy, Suspense, useState, type ReactNode } from "react";
+import { use, lazy, Suspense, useState, type ReactNode } from "react";
 import { T, useGT } from "gt-react";
 import {
   FileCode2,
@@ -34,6 +34,8 @@ import { useProjectFileQuery } from "../files/projectFilesQueryState";
 import { RelativeTime } from "../RelativeTime";
 import { Button } from "../ui/button";
 import { ProjectFavicon } from "../ProjectFavicon";
+import { RepoInsights } from "./RepoInsights";
+import { TeamContext } from "./roster";
 import { Avatar, useRelayLabels } from "./Identity";
 import styles from "./home.module.css";
 
@@ -78,15 +80,18 @@ function Stats({ added, removed }: { added: number; removed: number }) {
 
 function Activity({ threads, show, allAgents }: Pick<Props, "threads" | "show" | "allAgents">) {
   const labels = useRelayLabels();
+  const team = use(TeamContext);
   const gt = useGT();
   const [expanded, setExpanded] = useState(false);
-  const recent = threads.toSorted((a, b) => {
-    const priority = (t: EnvironmentThreadShell) =>
-      feedStatus(t) === "needs-you" ? 0 : feedStatus(t) === "working" ? 1 : 2;
-    return priority(a) - priority(b);
-  });
-  const working = threads.filter((t) => feedStatus(t) === "working").length;
-  const review = threads.filter((t) => feedStatus(t) === "needs-you").length;
+  const recent = threads
+    .filter((t) => assignedAgent(t.title, team.history))
+    .toSorted((a, b) => {
+      const priority = (t: EnvironmentThreadShell) =>
+        feedStatus(t) === "needs-you" ? 0 : feedStatus(t) === "working" ? 1 : 2;
+      return priority(a) - priority(b);
+    });
+  const working = recent.filter((t) => feedStatus(t) === "working").length;
+  const review = recent.filter((t) => feedStatus(t) === "needs-you").length;
   return (
     <div className="p-3">
       <div className="mb-1 flex items-center justify-between px-1">
@@ -112,7 +117,7 @@ function Activity({ threads, show, allAgents }: Pick<Props, "threads" | "show" |
         </p>
       )}
       {recent.slice(0, expanded ? undefined : 8).map((thread) => {
-        const agent = assignedAgent(thread.title);
+        const agent = assignedAgent(thread.title, team.history);
         const name = agent?.name ?? thread.runtime?.providerName ?? thread.providerInstanceId;
         const title = agent ? thread.title.slice(name.length + 3) : thread.title;
         const status = feedStatus(thread);
@@ -484,7 +489,10 @@ export function Dashboard(props: Props) {
         ) : (
           <div className={styles["panel-scroll"]} key={panel.tab}>
             {overview && (
-              <Summary project={project} git={git} show={show} refresh={status.refresh} />
+              <>
+                <Summary project={project} git={git} show={show} refresh={status.refresh} />
+                <RepoInsights project={project} threads={threads} show={show} root={repo} />
+              </>
             )}
             {git?.isRepo ? (
               <ChangedFiles project={project} git={git} panel={panel} show={show} cwd={repo} />

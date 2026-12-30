@@ -1,7 +1,8 @@
-import { useId, useRef, useState, type ComponentPropsWithRef, type RefObject } from "react";
+import { use, useId, useRef, useState, type ComponentPropsWithRef, type RefObject } from "react";
 import { CornerDownLeft } from "lucide-react";
 import { useGT } from "gt-react";
-import { mentionAt, relayAgents, type RelayAgent } from "@t3tools/client-runtime/relay-feed";
+import { mentionAt, type RelayAgent } from "@t3tools/client-runtime/relay-feed";
+import { TeamContext } from "./roster";
 import { Avatar } from "./Identity";
 import styles from "./home.module.css";
 
@@ -19,7 +20,8 @@ export function MentionInput({ ref, value, onValue, mentions = true, onKeyDown, 
   const [cursor, setCursor] = useState<number | null>(null);
   const [index, setIndex] = useState(0);
   const token = mentions && cursor !== null ? mentionAt(value, cursor) : null;
-  const choices = token ? relayAgents.filter((a) => a.handle.startsWith(token.query)) : [];
+  const team = use(TeamContext);
+  const choices = token ? team.agents.filter((a) => a.handle.startsWith(token.query)) : [];
   const active = choices[index] ? index : 0;
 
   function update(el: HTMLTextAreaElement) {

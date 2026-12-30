@@ -2,6 +2,8 @@ import { useState } from "react";
 import { useNavigate } from "@tanstack/react-router";
 import { useMessages } from "gt-react";
 import {
+  dedupeProviderSkillsByName,
+  isProviderSkillUserInvocable,
   resolveProviderSkillsForCwd,
   resolveProvidersForCwd,
 } from "@t3tools/client-runtime/providerSkills";
@@ -195,7 +197,11 @@ export function useComposerTools(props: ToolProps) {
     gitCwd: cwd,
     instanceId: provider?.instanceId,
   });
-  const skills = provider ? resolveProviderSkillsForCwd(provider.snapshot, cwd) : [];
+  const skills = provider
+    ? dedupeProviderSkillsByName(
+        resolveProviderSkillsForCwd(provider.snapshot, cwd).filter(isProviderSkillUserInvocable),
+      )
+    : [];
   return { picker, permissions, provider, selection, mode, modeAllowed, skills, workspace, setup };
 }
 
@@ -209,6 +215,6 @@ export function ReplyTools(props: ToolProps) {
   );
 }
 
-export function useComposerChoices() {
-  return useState<Choices>({});
+export function useComposerChoices(initial: Choices = {}) {
+  return useState<Choices>(initial);
 }

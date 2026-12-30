@@ -36,7 +36,12 @@
 }
 .relay-grid {
   display: grid;
-  grid-template-columns: minmax(0, 1fr) clamp(19rem, 31%, 23.5rem);
+  --relay-default-width: clamp(19rem, 31%, 23.5rem);
+  grid-template-columns: minmax(0, 1fr) clamp(
+      288px,
+      var(--relay-drag-width, var(--relay-panel-width, var(--relay-default-width))),
+      calc(100% - 365px)
+    );
   position: relative;
 
   height: 100%;
@@ -111,7 +116,6 @@
   overflow: hidden;
 }
 .repo-picker label:hover,
-.relay-person button:hover,
 .relay-conversation:hover,
 .relay-choices button:hover {
   background: var(--accent);
@@ -132,14 +136,6 @@
 .relay-composer fieldset {
   min-width: 0;
 }
-.post-reply {
-  background: var(--card);
-  color: var(--card-foreground);
-  border: 1px solid var(--border);
-  border-radius: calc(var(--radius) + 0.55rem);
-  box-shadow: var(--shadow-xs);
-}
-.post-reply:focus-within,
 .relay-search:focus-within {
   border-color: color-mix(in srgb, var(--ring) 55%, var(--border));
 }
@@ -158,11 +154,12 @@
   max-height: 13rem;
 }
 .composer-box textarea {
-  padding: 0.875rem 1rem 0.5rem;
-  min-height: 4.25rem;
+  padding: 0.75rem 0.875rem 0.25rem;
+  min-height: 3.625rem;
 }
 .composer-box footer {
-  padding: 0.35rem 0.625rem 0.625rem;
+  padding: 0.25rem 0.5rem 0.5rem;
+  flex-wrap: wrap;
   gap: 0.125rem;
   font-size: 0.8125rem;
   color: var(--muted-foreground);
@@ -228,7 +225,7 @@
   grid-template-columns: minmax(0, 1fr);
 }
 .relay-grid[data-panel="open"][data-detail="true"] {
-  grid-template-columns: minmax(0, 1fr) clamp(23rem, 46%, 46rem);
+  --relay-default-width: clamp(23rem, 46%, 46rem);
 }
 .open-panel {
   display: none;
@@ -236,7 +233,27 @@
 .relay-grid[data-panel="hidden"] .open-panel {
   display: block;
 }
+.panel-resize {
+  position: absolute;
+  inset-block: 0;
+  left: -4px;
+  z-index: 25;
+  width: 8px;
+  touch-action: none;
+}
+.relay-home .panel-resize {
+  cursor: col-resize;
+}
+.panel-resize:is(:hover, :active, :focus-visible)::after {
+  content: "";
+  position: absolute;
+  inset-block: 0;
+  left: 3px;
+  width: 2px;
+  background: var(--ring);
+}
 .relay-rail {
+  position: relative;
   min-width: 0;
   min-height: 0;
   display: flex;
@@ -319,8 +336,6 @@
   color: var(--foreground);
   font-size: 0.8125rem;
 }
-.relay-person,
-.relay-person button:first-child,
 .relay-conversation {
   display: flex;
   align-items: center;
@@ -328,23 +343,10 @@
   gap: 0.625rem;
   width: 100%;
 }
-.relay-person button:first-child {
-  font-size: 0.8125rem;
-  padding: 0.5rem;
-  border-radius: var(--control-radius);
-}
-.relay-person button:first-child {
-  line-height: 1.35;
-}
-.relay-person small,
 .relay-conversation small {
   display: block;
   font-size: 0.75rem;
   color: var(--muted-foreground);
-}
-.relay-person button[aria-pressed="true"] {
-  background: var(--accent);
-  color: var(--accent-foreground);
 }
 .activity-row .agent-status,
 .relay-conversation > svg:last-child {
@@ -388,9 +390,6 @@
   width: 100%;
   padding: 1rem;
 }
-.directory {
-  padding: 0.5rem 1rem;
-}
 .relay-conversation {
   padding: 0.875rem 1.25rem;
   border-bottom: 1px solid var(--border);
@@ -414,6 +413,7 @@
   position: sticky;
   bottom: 0.875rem;
   margin: auto 0 0;
+  background: var(--background);
   box-shadow: 0 1rem 0.5rem var(--background);
 }
 .relay-post[data-connected="true"] {
@@ -572,11 +572,10 @@
 }
 .post-reply {
   margin: 0.75rem 0;
-  padding: 0.5rem 0.75rem;
+  padding: 0;
 }
 .post-reply textarea {
-  padding-inline: 0.375rem;
-  padding-top: 0.25rem;
+  padding: 0.75rem 0.875rem 0.375rem;
   min-height: 2.5rem;
 }
 .relay-meta {
@@ -671,6 +670,9 @@
   inset-inline-end: 0.75rem;
 }
 @container home (width < 51rem) {
+  .panel-resize {
+    display: none;
+  }
   .relay-grid,
   .relay-grid[data-panel="open"][data-detail="true"] {
     grid-template-columns: minmax(0, 1fr);
@@ -692,6 +694,26 @@
   }
   .relay-grid[data-panel="open"] .feed {
     visibility: hidden;
+  }
+}
+@container home (width < 30rem) {
+  .feed > header {
+    gap: 0.25rem;
+  }
+  .repo-picker label {
+    gap: 0.25rem;
+    padding-inline: 0.125rem;
+  }
+  .repo-picker label > svg:first-child {
+    display: none;
+  }
+  .chat-action-label {
+    position: absolute;
+    width: 1px;
+    height: 1px;
+    overflow: hidden;
+    clip-path: inset(50%);
+    white-space: nowrap;
   }
 }
 @container home (width < 34rem) {

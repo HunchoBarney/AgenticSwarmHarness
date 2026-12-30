@@ -3,6 +3,7 @@ import { MessageId, RunId, ThreadId } from "@t3tools/contracts/baseSchemas";
 import type { OrchestrationV2ConversationMessage } from "@t3tools/contracts/orchestrationV2";
 import {
   assignedAgent,
+  availablePeers,
   completedUpdate,
   discussionTurn,
   feedStatus,
@@ -18,6 +19,9 @@ import {
   readTask,
   relayPeers,
   readmeSummary,
+  usageForTurns,
+  repoStack,
+  packageDetails,
 } from "./relayFeed.ts";
 import { v2ThreadId, v2Now, v2ThreadShell } from "./state/orchestrationV2TestFixtures.ts";
 
@@ -251,4 +255,67 @@ it("extracts a concise repository description without front matter, badges or co
   expect(readmeSummary(text)).toBe("Find local recipes and plan meals.");
   expect(readmeSummary("# Sample\n\n## Getting started\n\n~~~\nnpm i\n~~~")).toBe("");
   expect(readmeSummary("x".repeat(305)).length).toBeLessThanOrEqual(180);
+});
+
+it("routes project profiles, remembers their work when paused and shares only selected context", () => {
+  const qa = {
+    name: "QA_2",
+    handle: "qa_2",
+    color: "#cccccc",
+    instructions: "Reproduce before editing.",
+  };
+  const agents = [...relayPeers, qa];
+  expect(mentionAt("@qa_2", 5)?.query).toBe("qa_2");
+  expect(relayMentions("@QA_2 @qa_2 `@Pixel` @qa_2/pkg", agents)).toEqual(["QA_2"]);
+  expect(assignedAgent("QA_2 · check", agents)).toBe(qa);
+  const room = openDiscussion("@qa_2 check", [], agents);
+  const text = taskPrompt(room, "@qa_2 check", "", { agents, memory: "Use pnpm." });
+  expect(text).toContain(qa.instructions);
+  expect(text).toContain("Use pnpm.");
+  expect(readTask(text)).toEqual({ request: "@qa_2 check", context: "" });
+  const open = openDiscussion("check", ["Atlas", "QA_2"], agents);
+  expect(nextSpeaker(open, "@qa_2: reproduce", agents)?.speaker).toBe("QA_2");
+  expect(nextSpeaker(open, "@qa_2: reproduce", relayPeers)).toBeNull();
+  expect(availablePeers([], 0, [qa])).toEqual(["QA_2"]);
+});
+it("uses the provider ledger without adding cached input or reasoning twice", () => {
+  const usage = {
+    usageStatus: "complete" as const,
+    usageScope: "main_agent" as const,
+    hasSubagents: false,
+    inputTokens: 100,
+    cachedInputTokens: 30,
+    outputTokens: 20,
+    reasoningTokens: 5,
+  };
+  expect(
+    usageForTurns([
+      { turnTokenUsage: usage },
+      { turnTokenUsage: { ...usage, localCommand: true } },
+      { turnTokenUsage: { ...usage, otherUsage: { inputTokens: 8, outputTokens: 2 } } },
+      {},
+    ]),
+  ).toMatchObject({
+    input: 208,
+    output: 42,
+    cached: 60,
+    reported: 2,
+    missing: 1,
+  });
+});
+it("reports architecture from tracked project evidence", () => {
+  expect(
+    repoStack(["go.mod", "tsconfig.json", "pnpm-lock.yaml"], '{"dependencies":{"next":"15.0.0"}}'),
+  ).toEqual(expect.arrayContaining(["Go", "TypeScript", "pnpm", "Next.js"]));
+  expect(repoStack([], "{")).toEqual([]);
+  expect(
+    packageDetails(
+      '{"scripts":{"test":"vp test","build":false},"description":"Web client","main":"./app.ts"}',
+    ),
+  ).toEqual({ description: "Web client", entry: "./app.ts", scripts: [["test", "vp test"]] });
+  expect(packageDetails('{"main":"../elsewhere","scripts":"ignore"}')).toEqual({
+    description: "",
+    entry: "",
+    scripts: [],
+  });
 });

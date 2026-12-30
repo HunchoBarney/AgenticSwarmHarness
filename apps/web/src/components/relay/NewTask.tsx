@@ -9,19 +9,18 @@ import {
   type RelayAgent,
   availablePeers,
   openDiscussion,
-  openTurnLimit,
   relayMentions,
-  relayPeers,
 } from "@t3tools/client-runtime/relay-feed";
 import type { EnvironmentProject } from "@t3tools/client-runtime/state/shell";
 import { squashAtomCommandFailure } from "@t3tools/client-runtime/state/runtime";
 import { ComposerControl } from "../chat/ComposerControl";
-import { ComposerSurface } from "../chat/ComposerSurface";
+import { TeamContext, useTeam } from "./roster";
+import { ComposerSurface, composerMainSurfaceClassName } from "../chat/ComposerSurface";
 import { ComposerPrimaryActions } from "../chat/ComposerPrimaryActions";
 import { BranchToolbarEnvModeSelector } from "../BranchToolbarEnvModeSelector";
 import { Dialog, DialogHeader, DialogPanel, DialogPopup, DialogTitle } from "../ui/dialog";
 import { Menu, MenuPopup, MenuItem, MenuTrigger, MenuSeparator } from "../ui/menu";
-import { useComposerChoices, useComposerTools } from "./ComposerTools";
+import { type Choices, useComposerChoices, useComposerTools } from "./ComposerTools";
 import {
   isProviderSendTurnSupportedImageMimeType,
   getProviderAttachmentLimitError,
@@ -73,6 +72,7 @@ export function NewTask({
   initialProject,
   initialAgent,
   initialText = "",
+  initialChoices,
   inline = false,
   close,
   assigned,
@@ -81,6 +81,7 @@ export function NewTask({
   initialProject: string;
   initialAgent?: RelayAgent;
   initialText?: string;
+  initialChoices?: Choices;
   inline?: boolean;
   close?: () => void;
   assigned: (key: string) => void;
@@ -88,13 +89,16 @@ export function NewTask({
   const gt = useGT();
   const input = useRef<HTMLTextAreaElement>(null);
   const [prompt, setPrompt] = useState(initialAgent ? "@" + initialAgent.name + " " : initialText);
-  const mentioned = relayMentions(prompt);
   const threads = useQuietThreadShells();
   const fileInput = useRef<HTMLInputElement>(null);
   const [images, setImages] = useState<UploadChatImageAttachment[]>([]);
   const [preparing, setPreparing] = useState(false);
   const [selected, setSelected] = useState(initialProject);
-  const [choices, change] = useComposerChoices();
+  const [choices, change] = useComposerChoices(initialChoices);
+  const team = useTeam(selected);
+  const paused = relayMentions(prompt, team.history).find(
+    (name) => !team.agents.some((a) => a.name === name),
+  );
   const [plan, setPlan] = useState(false);
   const [isolated, setIsolated] = useState(false);
   const [error, setError] = useState("");
@@ -143,6 +147,8 @@ export function NewTask({
   async function assign() {
     if (
       busy.current ||
+      !team.agents.length ||
+      paused ||
       !project ||
       !online ||
       !provider ||
@@ -159,11 +165,12 @@ export function NewTask({
         threads.filter(
           (t) => t.environmentId === project.environmentId && t.projectId === project.id,
         ),
-        parseInt(randomUUID().slice(-2), 16) % relayPeers.length,
+        parseInt(randomUUID().slice(-2), 16) % team.agents.length,
+        team.agents,
       );
       const result = await start({
         environmentId: project.environmentId,
-        room: openDiscussion(prompt, peers),
+        room: openDiscussion(prompt, peers, team.agents),
         checkout: {
           projectId: project.id,
           modelSelection: selection,
@@ -234,163 +241,177 @@ export function NewTask({
             </Select>
           </div>
         )}
-        <ComposerSurface.Shell>
-          <ComposerSurface.Host className={styles["composer-box"]}>
-            <MentionInput
-              ref={input}
-              aria-label={gt`Task instructions`}
-              value={prompt}
-              required
-              rows={inline ? 2 : 4}
-              placeholder={gt`What should we work on? Type @ to mention an agent.`}
-              onValue={setPrompt}
-              onPaste={(e) => {
-                if (e.clipboardData.files.length) {
-                  e.preventDefault();
-                  void attach(Array.from(e.clipboardData.files));
-                }
-              }}
-              onKeyDown={(e) => {
-                if ((e.metaKey || e.ctrlKey) && e.key === "Enter" && !e.nativeEvent.isComposing) {
-                  e.preventDefault();
-                  void assign();
-                }
-              }}
-            />
-            {images.length > 0 && (
-              <div className={styles["images"]}>
-                {images.map((img) => (
-                  <button
-                    type="button"
-                    key={img.id}
-                    aria-description={img.name}
-                    aria-label={gt`Remove attachment`}
-                    onClick={() => setImages((items) => items.filter((item) => item !== img))}
+        <TeamContext value={team}>
+          <ComposerSurface.Shell contextRow>
+            <ComposerSurface.Host>
+              <div className={composerMainSurfaceClassName(styles["composer-box"])}>
+                <MentionInput
+                  ref={input}
+                  aria-label={gt`Task instructions`}
+                  value={prompt}
+                  required
+                  rows={inline ? 2 : 4}
+                  placeholder={gt`Ask the team or @mention an agent`}
+                  onValue={setPrompt}
+                  onPaste={(e) => {
+                    if (e.clipboardData.files.length) {
+                      e.preventDefault();
+                      void attach(Array.from(e.clipboardData.files));
+                    }
+                  }}
+                  onKeyDown={(e) => {
+                    if (!e.shiftKey && e.key === "Enter" && !e.nativeEvent.isComposing) {
+                      e.preventDefault();
+                      void assign();
+                    }
+                  }}
+                />
+                {images.length > 0 && (
+                  <div className={styles["images"]}>
+                    {images.map((img) => (
+                      <button
+                        type="button"
+                        key={img.id}
+                        aria-description={img.name}
+                        aria-label={gt`Remove attachment`}
+                        onClick={() => setImages((items) => items.filter((item) => item !== img))}
+                      >
+                        <img src={img.dataUrl} alt={img.name} />
+                        <X size={14} />
+                      </button>
+                    ))}
+                  </div>
+                )}
+                <footer>
+                  <input
+                    hidden
+                    type="file"
+                    ref={fileInput}
+                    accept="image/png,image/jpeg,image/gif,image/webp,image/heic"
+                    multiple
+                    onChange={(e) => {
+                      void attach(Array.from(e.target.files ?? []));
+                      e.target.value = "";
+                    }}
+                  />
+                  <ComposerControl
+                    disabled={preparing}
+                    aria-label={gt`Attach images`}
+                    onClick={() => fileInput.current?.click()}
                   >
-                    <img src={img.dataUrl} alt={img.name} />
-                    <X size={14} />
-                  </button>
-                ))}
-              </div>
-            )}
-            <footer>
-              <input
-                hidden
-                type="file"
-                ref={fileInput}
-                accept="image/png,image/jpeg,image/gif,image/webp,image/heic"
-                multiple
-                onChange={(e) => {
-                  void attach(Array.from(e.target.files ?? []));
-                  e.target.value = "";
-                }}
-              />
-              <ComposerControl
-                disabled={preparing}
-                aria-label={gt`Attach images`}
-                onClick={() => fileInput.current?.click()}
-              >
-                <Paperclip />
-              </ComposerControl>
-              <Menu
-                onOpenChange={(open) => {
-                  if (open) tools.workspace.refresh();
-                }}
-              >
-                <MenuTrigger render={<ComposerControl aria-label={gt`Skills and tools`} />}>
-                  <Wrench />
-                </MenuTrigger>
-                <MenuPopup align="start" className="max-h-72 overflow-auto">
-                  {tools.skills.map((skill) => (
-                    <MenuItem
-                      key={skill.path + skill.name}
+                    <Paperclip />
+                  </ComposerControl>
+                  <Menu
+                    onOpenChange={(open) => {
+                      if (open) tools.workspace.refresh();
+                    }}
+                  >
+                    <MenuTrigger render={<ComposerControl aria-label={gt`Skills and tools`} />}>
+                      <Wrench />
+                    </MenuTrigger>
+                    <MenuPopup align="start" className="max-h-72 overflow-auto">
+                      {tools.skills.map((skill) => (
+                        <MenuItem
+                          key={skill.path + skill.name}
+                          onClick={() => {
+                            setPrompt(
+                              (value) =>
+                                value +
+                                (value && !value.endsWith(" ") ? " " : "") +
+                                (skill.userInvocationOnly ? "/" : "$") +
+                                skill.name +
+                                " ",
+                            );
+                            requestAnimationFrame(() => input.current?.focus());
+                          }}
+                        >
+                          <Wrench />
+                          {(skill.userInvocationOnly ? "/" : "$") + skill.name}
+                        </MenuItem>
+                      ))}
+                      {tools.skills.length > 0 && <MenuSeparator />}
+                      <MenuItem render={<Link to="/settings/tools" onClick={close} />}>
+                        <Blocks />
+                        <T>Manage tools</T>
+                      </MenuItem>
+                      <MenuItem onClick={tools.setup}>
+                        <T>Manage providers</T>
+                      </MenuItem>
+                    </MenuPopup>
+                  </Menu>
+                  <ComposerControl aria-pressed={plan} onClick={() => setPlan(!plan)}>
+                    <ListChecks />
+                    <T>Plan</T>
+                  </ComposerControl>
+                  <div className="flex-1" />
+                  {online && tools.picker}
+                  {project ? (
+                    <ComposerPrimaryActions
+                      compact={false}
+                      canOperateThread={!!online}
+                      pendingAction={null}
+                      isRunning={false}
+                      canInterrupt={false}
+                      isSendBusy={sending}
+                      isSendHeld={preparing}
+                      sendDisabledReason={
+                        !modeAllowed ? gt`Choose an available permission mode.` : null
+                      }
+                      isEnvironmentUnavailable={!online}
+                      isPreparingWorktree={false}
+                      hasSendableContent={
+                        !!prompt.trim() &&
+                        !!selection &&
+                        !preparing &&
+                        !!team.agents.length &&
+                        !paused
+                      }
+                      hideCompactToggle
+                      onPreviousPendingQuestion={() => {}}
+                      onInterrupt={() => {}}
+                    />
+                  ) : (
+                    <Button
+                      size="sm-pill"
+                      type="button"
                       onClick={() => {
-                        setPrompt(
-                          (value) =>
-                            value +
-                            (value && !value.endsWith(" ") ? " " : "") +
-                            "$" +
-                            skill.name +
-                            " ",
-                        );
-                        requestAnimationFrame(() => input.current?.focus());
+                        close?.();
+                        openCommandPalette({ open: "add-project" });
                       }}
                     >
-                      <Wrench />
-                      {"$" + skill.name}
-                    </MenuItem>
-                  ))}
-                  {tools.skills.length > 0 && <MenuSeparator />}
-                  <MenuItem render={<Link to="/settings/tools" onClick={close} />}>
-                    <Blocks />
-                    <T>Manage tools</T>
-                  </MenuItem>
-                  <MenuItem onClick={tools.setup}>
-                    <T>Manage providers</T>
-                  </MenuItem>
-                </MenuPopup>
-              </Menu>
-              <ComposerControl aria-pressed={plan} onClick={() => setPlan(!plan)}>
-                <ListChecks />
-                <T>Plan</T>
-              </ComposerControl>
+                      <T>Add repository</T>
+                    </Button>
+                  )}
+                </footer>
+              </div>
+            </ComposerSurface.Host>
+            <ComposerSurface.ContextStrip className={styles["task-options"]}>
+              {project && !project.isScratch && (
+                <>
+                  <BranchToolbarEnvModeSelector
+                    envLocked={false}
+                    effectiveEnvMode={isolated ? "worktree" : "local"}
+                    activeWorktreePath={null}
+                    onEnvModeChange={(env) => setIsolated(env === "worktree")}
+                  />
+                  {checkout?.refName && (
+                    <span className="flex min-w-0 items-center gap-1.5">
+                      <GitBranch size={13} className="shrink-0" />
+                      <span className="truncate">{checkout.refName}</span>
+                    </span>
+                  )}
+                </>
+              )}
               <div className="flex-1" />
-              {online && tools.picker}
-              {project ? (
-                <ComposerPrimaryActions
-                  compact={false}
-                  canOperateThread={!!online}
-                  pendingAction={null}
-                  isRunning={false}
-                  canInterrupt={false}
-                  isSendBusy={sending}
-                  isSendHeld={preparing}
-                  sendDisabledReason={
-                    !modeAllowed ? gt`Choose an available permission mode.` : null
-                  }
-                  isEnvironmentUnavailable={!online}
-                  isPreparingWorktree={false}
-                  hasSendableContent={!!prompt.trim() && !!selection && !preparing}
-                  hideCompactToggle
-                  onPreviousPendingQuestion={() => {}}
-                  onInterrupt={() => {}}
-                />
-              ) : (
-                <Button
-                  size="sm-pill"
-                  type="button"
-                  onClick={() => {
-                    close?.();
-                    openCommandPalette({ open: "add-project" });
-                  }}
-                >
-                  <T>Add repository</T>
-                </Button>
-              )}
-            </footer>
-          </ComposerSurface.Host>
-        </ComposerSurface.Shell>
-        <div className={styles["task-options"]}>
-          {project && !project.isScratch && (
-            <>
-              <BranchToolbarEnvModeSelector
-                envLocked={false}
-                effectiveEnvMode={isolated ? "worktree" : "local"}
-                activeWorktreePath={null}
-                onEnvModeChange={(env) => setIsolated(env === "worktree")}
-              />
-              {checkout?.refName && (
-                <span className="flex min-w-0 items-center gap-1.5">
-                  <GitBranch size={13} className="shrink-0" />
-                  <span className="truncate">{checkout.refName}</span>
-                </span>
-              )}
-            </>
-          )}
-          <div className="flex-1" />
-          {!mentioned.length && <span>{gt`Team · up to ${{ count: openTurnLimit }} turns`}</span>}
-          {online && tools.permissions}
-        </div>
+              {online && tools.permissions}
+            </ComposerSurface.ContextStrip>
+          </ComposerSurface.Shell>
+        </TeamContext>
+        {project && (!team.agents.length || paused) && (
+          <p role="alert">
+            <T>Enable this agent or choose an available agent in Agents.</T>
+          </p>
+        )}
         {online && (!provider || provider.instanceId === "devReplay") && (
           <p>
             <Link to="/settings/providers" onClick={close}>

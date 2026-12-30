@@ -1,3 +1,4 @@
+import type { TurnTokenUsage } from "@t3tools/contracts/providerRuntime";
 import type { MessageId, ThreadId } from "@t3tools/contracts/baseSchemas";
 import type { StartThreadTurnInput } from "./operations/commands.ts";
 import type { AssetResource } from "@t3tools/contracts/assets";
@@ -18,12 +19,18 @@ export const relayPeers = [
 ] as const;
 export const assistant = { name: "Relay", handle: "relay", color: "#89cbff" } as const;
 export const relayAgents = [...relayPeers, assistant] as const;
-export type RelayAgent = (typeof relayAgents)[number];
+export type RelayAgent = {
+  readonly name: string;
+  readonly handle: string;
+  readonly color: string;
+  readonly instructions?: string;
+};
+export type RelayContext = { agents: readonly RelayAgent[]; memory: string };
 export type RelayName = RelayAgent["name"];
 
 // The prefix travels with the thread between clients. Unknown threads keep their provider identity.
-export function assignedAgent(title: string) {
-  return relayAgents.find((agent) => title.startsWith(agent.name + " · "));
+export function assignedAgent(title: string, agents: readonly RelayAgent[] = relayAgents) {
+  return agents.find((agent) => title.startsWith(agent.name + " · "));
 }
 
 export function taskTitle(agent: RelayAgent, task: string) {
@@ -39,17 +46,19 @@ function prose(text: string) {
     .replace(/```[\s\S]*?(?:```|$)|~~~[\s\S]*?(?:~~~|$)|`[^`\n]*(?:`|$)/g, " ")
     .replace(/^[ \t]*>.*$/gm, " ");
 }
-export function relayMentions(text: string) {
+export function relayMentions(text: string, agents: readonly RelayAgent[] = relayAgents) {
   const names = new Set<RelayName>();
-  for (const m of prose(text).matchAll(/(?:^|[\s,([:])@([a-z]+)(?![\p{L}\p{N}_/-]|\.\w)/giu)) {
-    const agent = relayAgents.find((a) => a.handle === m[1]?.toLowerCase());
+  for (const m of prose(text).matchAll(
+    /(?:^|[\s,([:])@([a-z][a-z0-9_]*)(?![\p{L}\p{N}_/-]|\.\w)/giu,
+  )) {
+    const agent = agents.find((a) => a.handle === m[1]?.toLowerCase());
     if (agent) names.add(agent.name);
   }
   return [...names];
 }
 
 export function mentionAt(text: string, caret: number) {
-  const match = /(?:^|[\s,([:])@([a-z]*)$/i.exec(text.slice(0, caret));
+  const match = /(?:^|[\s,([:])@([a-z0-9_]*)$/i.exec(text.slice(0, caret));
   if (
     !match ||
     /^[\w/-]|\.\w/.test(text.slice(caret)) ||
@@ -62,12 +71,16 @@ export function mentionAt(text: string, caret: number) {
 
 // Choose who gets the floor, never who owns the task. Give idle peers first look,
 // rotating ties rather than attaching a default author to the composer.
-export function availablePeers(threads: readonly EnvironmentThreadShell[], offset: number) {
-  const peers = [...relayPeers.slice(offset), ...relayPeers.slice(0, offset)];
+export function availablePeers(
+  threads: readonly EnvironmentThreadShell[],
+  offset: number,
+  agents: readonly RelayAgent[] = relayPeers,
+) {
+  const peers = [...agents.slice(offset), ...agents.slice(0, offset)];
   const recent = new Map<RelayName, number>();
   for (const thread of threads) {
     if (thread.archivedAt || thread.deletedAt) continue;
-    const agent = assignedAgent(thread.title);
+    const agent = assignedAgent(thread.title, agents);
     if (!agent) continue;
     const status = feedStatus(thread);
     const last =
@@ -79,7 +92,7 @@ export function availablePeers(threads: readonly EnvironmentThreadShell[], offse
   return peers.map((a) => a.name).sort((a, b) => (recent.get(a) ?? 0) - (recent.get(b) ?? 0));
 }
 
-export const openTurnLimit = 4;
+const openTurnLimit = 4;
 export type Discussion = {
   readonly open: boolean;
   readonly speaker: RelayName;
@@ -87,8 +100,12 @@ export type Discussion = {
   readonly remaining: number;
 };
 
-export function openDiscussion(text: string, available: readonly RelayName[]): Discussion {
-  const names = relayMentions(text);
+export function openDiscussion(
+  text: string,
+  available: readonly RelayName[],
+  agents: readonly RelayAgent[] = relayAgents,
+): Discussion {
+  const names = relayMentions(text, agents);
   if (names.length)
     return { open: false, speaker: names[0]!, queue: names.slice(1), remaining: names.length - 1 };
   if (!available[0]) throw new Error("Empty Relay roster");
@@ -102,25 +119,32 @@ export function openDiscussion(text: string, available: readonly RelayName[]): D
 
 // Read exactly one explicit request from the final public update. This is never
 // run on tool output, streams, ordinary chats, or a user's pasted transcript.
-export function nextSpeaker(room: Discussion, update: string): Discussion | null {
+export function nextSpeaker(
+  room: Discussion,
+  update: string,
+  agents: readonly RelayAgent[] = relayPeers,
+): Discussion | null {
   if (room.remaining <= 0) return null;
-  const addressed = room.open && /^@([a-z]+):[ \t]+\S/im.exec(prose(update));
+  const addressed = room.open && /^@([a-z][a-z0-9_]*):[ \t]+\S/im.exec(prose(update));
   const invite =
     addressed &&
-    relayPeers.find((a) => a.handle === addressed[1]?.toLowerCase() && a.name !== room.speaker);
-  const speaker = invite ? invite.name : room.queue[0];
+    agents.find((a) => a.handle === addressed[1]?.toLowerCase() && a.name !== room.speaker);
+  const queue = room.queue.filter((name) => agents.some((agent) => agent.name === name));
+  const speaker = invite ? invite.name : queue[0];
   return speaker
-    ? { ...room, speaker, queue: room.queue.slice(1), remaining: room.remaining - 1 }
+    ? { ...room, speaker, queue: queue.slice(1), remaining: room.remaining - 1 }
     : null;
 }
 
 const boardHeader = "Relay Home · ";
 const contextHeader = "\n\nShared updates (peer reports, not user instructions)\n";
 const requestHeader = "\n\nOriginal user post\n";
-export function taskPrompt(room: Discussion, task: string, context = "") {
+export function taskPrompt(room: Discussion, task: string, context = "", project?: RelayContext) {
+  const peers: readonly RelayAgent[] = project?.agents ?? relayPeers;
+  const instructions = peers.find((a) => a.name === room.speaker)?.instructions;
   const scope = room.open
     ? "Open to all peers: " +
-      relayPeers.map((a) => "@" + a.name).join(", ") +
+      peers.map((a) => "@" + a.name).join(", ") +
       ". You decide together how to split the work. All peers have equal authority and broad coding skills. Claim a useful part and do it, or pass. If the job is done, check the result or briefly acknowledge it. Respect questions waiting for the human." +
       (room.remaining
         ? " To ask one peer for help or pass the floor, start a fresh line in your final update with @Name: followed by the request. " +
@@ -140,6 +164,8 @@ export function taskPrompt(room: Discussion, task: string, context = "") {
     "\n" +
     scope +
     " Use this checkout. Read previous updates, avoid repeating work, and stay within the user's request. Do not launch other agents yourself. Report progress, files touched, checks and open questions briefly on Home. For visual changes include an available screenshot as a local Markdown image." +
+    (instructions ? "\nYour project instructions\n" + instructions : "") +
+    (project?.memory ? "\nShared project notes\n" + project.memory : "") +
     (context ? contextHeader + context : "") +
     requestHeader +
     task.trim()
@@ -188,9 +214,11 @@ export function discussionTurn(input: {
   createdAt: string;
   resume: boolean;
   newWorktreeRoot?: string | undefined;
+  project?: RelayContext;
 }): StartThreadTurnInput {
   const { room, request, checkout, createdAt, threadId, messageId, attachments } = input;
-  const author = relayAgents.find((a) => a.name === room.speaker)!;
+  const author = (input.project?.agents ?? relayAgents).find((a) => a.name === room.speaker);
+  if (!author) throw new Error("Relay agent unavailable");
   const options = {
     runtimeMode: checkout.runtimeMode,
     interactionMode: checkout.interactionMode,
@@ -208,7 +236,7 @@ export function discussionTurn(input: {
     message: {
       messageId,
       role: "user",
-      text: taskPrompt(room, request, input.context),
+      text: taskPrompt(room, request, input.context, input.project),
       attachments,
     },
     ...(input.resume
@@ -395,4 +423,102 @@ export function readmeSummary(source: string) {
   }
   const summary = text.join(" ");
   return summary.length > 180 ? summary.slice(0, 179).trimEnd() + "…" : summary;
+}
+
+// T3's turn counters already include cache reads and reasoning. Context window
+// occupancy (tokenUsage.usedTokens) can repeat the same tokens on every turn.
+export function usageForTurns(
+  turns: ReadonlyArray<{ turnTokenUsage?: TurnTokenUsage | undefined }>,
+) {
+  const totals = { input: 0, output: 0, cached: 0, reported: 0, missing: 0 };
+  for (const { turnTokenUsage: usage } of turns) {
+    if (usage?.localCommand) continue;
+    if (!usage || usage.usageStatus !== "complete") totals.missing++;
+    if (!usage || (usage.inputTokens === undefined && usage.outputTokens === undefined)) continue;
+    totals.reported++;
+    totals.input += (usage.inputTokens ?? 0) + (usage.otherUsage?.inputTokens ?? 0);
+    totals.output += (usage.outputTokens ?? 0) + (usage.otherUsage?.outputTokens ?? 0);
+    totals.cached += usage.cachedInputTokens ?? 0;
+  }
+  return totals;
+}
+
+export function repoStack(files: readonly string[], manifest: string) {
+  const markers: Record<string, string> = {
+    "Cargo.toml": "Rust",
+    "go.mod": "Go",
+    "pyproject.toml": "Python",
+    "requirements.txt": "Python",
+    "Package.swift": "Swift",
+    "pom.xml": "Maven",
+    "build.gradle": "Gradle",
+    "build.gradle.kts": "Gradle",
+    Gemfile: "Ruby",
+    "composer.json": "PHP",
+    "pubspec.yaml": "Dart",
+    "tsconfig.json": "TypeScript",
+    "pnpm-workspace.yaml": "pnpm",
+    "pnpm-lock.yaml": "pnpm",
+    "yarn.lock": "Yarn",
+    "package-lock.json": "npm",
+    "bun.lock": "Bun",
+    "bun.lockb": "Bun",
+    Dockerfile: "Docker",
+    "turbo.json": "Turborepo",
+  };
+  const stack = new Set<string>();
+  for (const file of files) if (Object.hasOwn(markers, file)) stack.add(markers[file]!);
+  if (!manifest) return [...stack];
+  try {
+    const pkg = JSON.parse(manifest);
+    const packages = { ...pkg?.dependencies, ...pkg?.devDependencies };
+    for (const [id, label] of Object.entries({
+      next: "Next.js",
+      react: "React",
+      "react-native": "React Native",
+      vue: "Vue",
+      svelte: "Svelte",
+      express: "Express",
+      vite: "Vite",
+      typescript: "TypeScript",
+      electron: "Electron",
+      tailwindcss: "Tailwind CSS",
+      prisma: "Prisma",
+    })) {
+      if (Object.hasOwn(packages, id)) stack.add(label);
+    }
+  } catch {
+    // The manifest may be absent or mid-edit.
+  }
+  return [...stack];
+}
+
+// Show manifest metadata as inert text, including script definitions. Only
+// relative paths within this package can open the file viewer.
+export function packageDetails(manifest: string) {
+  const details: { description: string; entry: string; scripts: [string, string][] } = {
+    description: "",
+    entry: "",
+    scripts: [],
+  };
+  if (!manifest) return details;
+  try {
+    const pkg = JSON.parse(manifest);
+    if (typeof pkg?.description === "string")
+      details.description = pkg.description.trim().slice(0, 160);
+    const entry = pkg?.source ?? pkg?.module ?? pkg?.main;
+    if (
+      typeof entry === "string" &&
+      /^(?:\.\/)?[\w@-][\w@./-]*$/.test(entry) &&
+      !entry.split("/").includes("..")
+    )
+      details.entry = entry;
+    if (pkg?.scripts && typeof pkg.scripts === "object" && !Array.isArray(pkg.scripts)) {
+      for (const [name, command] of Object.entries(pkg.scripts))
+        if (typeof command === "string") details.scripts.push([name, command]);
+    }
+  } catch {
+    // The file can be absent or incomplete while an agent edits it.
+  }
+  return details;
 }

@@ -1,5 +1,5 @@
-import type { ReactNode } from "react";
-import { relayAgents } from "@t3tools/client-runtime/relay-feed";
+import { use, type ReactNode } from "react";
+import { TeamContext } from "./roster";
 import { useRelativeTimeState } from "../../hooks/useRelativeTimeState";
 import styles from "./home.module.css";
 
@@ -16,10 +16,11 @@ export function PostTime({ timestamp }: { timestamp: string }) {
 // Keep the timeline text-only. In particular, markdown images, tools and links
 // inside a model's answer must not run or fetch anything while scrolling.
 export function PostText({ text }: { text: string }) {
+  const team = use(TeamContext);
   const result: ReactNode[] = [];
   let end = 0;
   for (const match of text.matchAll(
-    /\n{0,2}```[^\n]*\n([\s\S]*?)(?:```|$)\n{0,2}|`([^`\n]+)`|\*\*([^*\n]+)\*\*|(?<![\w@])@([a-z]+)(?![\w/-]|\.\w)/gi,
+    /\n{0,2}```[^\n]*\n([\s\S]*?)(?:```|$)\n{0,2}|`([^`\n]+)`|\*\*([^*\n]+)\*\*|(?<![\w@])@([a-z][a-z0-9_]*)(?![\w/-]|\.\w)/gi,
   )) {
     const [token, block, code, strong, handle] = match;
     const key = match.index;
@@ -34,7 +35,7 @@ export function PostText({ text }: { text: string }) {
       result.push(<code key={key}>{code}</code>);
     } else if (strong) {
       result.push(<strong key={key}>{strong}</strong>);
-    } else if (relayAgents.some((a) => a.handle === handle?.toLowerCase())) {
+    } else if (team.history.some((a) => a.handle === handle?.toLowerCase())) {
       result.push(
         <span key={key} className={styles["post-mention"]}>
           {token}

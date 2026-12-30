@@ -1,3 +1,4 @@
+import { usageForTurns } from "../relayFeed.ts";
 import { msg } from "gt-i18n";
 import { translatableMessage } from "../errors/translatable.ts";
 import type { EnvironmentId, ThreadId } from "@t3tools/contracts/baseSchemas";
@@ -157,6 +158,25 @@ export function createOrchestrationEnvironmentAtoms<R, E>(
     });
   };
   return {
+    // Only read turn usage, with bounded concurrency. Never request the message bodies.
+    relayTokenUsage: createEnvironmentQueryAtomFamily(runtime, {
+      label: "environment-data:orchestration:relay-token-usage",
+      staleTimeMs: 60_000,
+      idleTtlMs: 90_000,
+      execute: (input: { readonly threadIds: readonly ThreadId[]; readonly revision: string }) =>
+        Effect.forEach(
+          input.threadIds,
+          (threadId) =>
+            request(ORCHESTRATION_V2_WS_METHODS.getThreadProjection, {
+              threadId,
+              fields: ["providerTurns"],
+            }).pipe(
+              Effect.map((p) => usageForTurns(p.providerTurns)),
+              Effect.orElseSucceed(() => null),
+            ),
+          { concurrency: 3 },
+        ),
+    }),
     threadTitles: createEnvironmentQueryAtomFamily(runtime, {
       label: "environment-data:orchestration:thread-titles",
       // Timeline rows ask one by one and unmount as they scroll away; coming back must not ask again.
