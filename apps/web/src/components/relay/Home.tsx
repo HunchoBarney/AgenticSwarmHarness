@@ -32,11 +32,7 @@ import {
   type RelayAgent,
 } from "@t3tools/client-runtime/relay-feed";
 import type { EnvironmentThreadShell } from "@t3tools/client-runtime/state/shell";
-import {
-  scopedProjectKey,
-  scopedThreadKey,
-  scopeProjectRef,
-} from "@t3tools/client-runtime/environment";
+import { scopedProjectKey, scopedThreadKey } from "@t3tools/client-runtime/environment";
 import {
   useProjects,
   useQuietThreadShells,
@@ -60,15 +56,18 @@ import { WorkspacePageHeader } from "../WorkspacePageHeader";
 import { Button } from "../ui/button";
 import { ProjectFavicon } from "../ProjectFavicon";
 import { useRelayLabels } from "./Identity";
-import { Dashboard, type Panel, type SideDraft } from "./Dashboard";
+import { Dashboard, type Panel } from "./Dashboard";
 import { ConnectedApps } from "./ConnectedApps";
 import { NewTask } from "./NewTask";
 import { projectKey, selectRelayProject, useRelayProjectKey } from "./project";
 import { useDiscussionLinks } from "./DiscussionHost";
 import { Post } from "./Post";
-import { useNewThreadHandler } from "../../hooks/useHandleNewThread";
-import { readNewThreadProjectRef } from "../../lib/newThreadProject";
-import { TeamContext, useTeam } from "./roster";
+import type { ThreadId } from "@t3tools/contracts/baseSchemas";
+import { RelayMessages } from "../chat/relayMessages";
+import { RelayThread } from "./RelayThread";
+import { useBoard } from "./Swarm";
+import { BoardFeed, StopSwarm } from "./BoardFeed";
+import { ownerName, TeamContext, useTeam } from "./roster";
 import { PanelResize } from "./PanelResize";
 import { AgentDirectory } from "./AgentDirectory";
 import type { Choices } from "./ComposerTools";
@@ -108,28 +107,29 @@ export function RelayHome() {
   const machine = current?.environmentId ?? primary?.environmentId;
   const repo = current ? projectKey(current) : "";
   const team = useTeam(repo);
-  const startChat = useNewThreadHandler();
+
   const [width, saveWidth] = useLocalStorage("relay.panelWidth.v1", null, widthSchema);
   const links = useDiscussionLinks(repo);
   const agentOf = (t: EnvironmentThreadShell) => assignedAgent(t.title, team.history);
-  const [starting, setStarting] = useState(false);
-  const [chatFailed, setChatFailed] = useState(false);
-  async function newChat() {
+  const [chat, setChat] = useState<{ repo: string; id: ThreadId | null } | null>(null);
+  const board = useBoard(repo);
+  const messages = new Map<string, string>();
+  const byId = new Map(board.data.messages.map((m) => [m.id, m.text]));
+  for (const task of board.data.tasks) {
+    const original = byId.get(task.id);
+    if (original) for (const worker of task.workers) messages.set(worker.messageId, original);
+  }
+  const boardThreads = new Set(
+    board.data.tasks.flatMap((task) => task.workers.map((w) => w.threadId)),
+  );
+  function newChat() {
     if (!current) {
       addRepository();
       return;
     }
-    if (starting) return;
-    setStarting(true);
-    setChatFailed(false);
-    try {
-      const ref = scopeProjectRef(current.environmentId, current.id);
-      const opened = await startChat(readNewThreadProjectRef(ref));
-      if (!opened) setChatFailed(true);
-    } catch {
-      setChatFailed(true);
-    }
-    setStarting(false);
+    setQuery("");
+    setSearching(false);
+    setChat({ repo, id: null });
   }
   function conversationId(t: EnvironmentThreadShell) {
     return links[t.id] ?? (t.group?.id.startsWith("relay-") ? t.group.id : undefined);
@@ -162,10 +162,13 @@ export function RelayHome() {
         (t.latestRun || t.visibleItemCount || t.hasPendingUserInput || t.hasPendingApprovals),
     )
     .sort((a, b) => Date.parse(activityTime(b)) - Date.parse(activityTime(a)));
+  const chatting = view === "Messages" && chat?.repo === repo && !!current;
+  const selectedChat = chatting && threads.find((t) => t.id === chat?.id);
   const needs = threads.filter((t) => feedStatus(t) === "needs-you").length;
   const search = query.trim().toLowerCase();
   const entries = threads.filter((t) => {
     const agent = agentOf(t);
+    if (view === "Home" && (board.loading || boardThreads.has(t.id))) return false;
     if (view === "Messages" && agent) return false;
     if ((view === "Home" || view === "Agents") && !agent) return false;
     if (view === "Bookmarks" && !saved.includes(keyOf(t))) return false;
@@ -199,7 +202,7 @@ export function RelayHome() {
     setAgentName(name);
     setSearching(false);
     setQuery("");
-    setChatFailed(false);
+    setChat(null);
     setLimit(20);
     scroller.current?.scrollTo(0, 0);
   }
@@ -218,7 +221,7 @@ export function RelayHome() {
   function toggleAgent(name: string) {
     show("Home", agentName === name ? "" : name);
   }
-  function post(t: EnvironmentThreadShell, side?: SideDraft, connected = false) {
+  function post(t: EnvironmentThreadShell, first: boolean, connected = false) {
     const key = keyOf(t);
     return (
       <Post
@@ -228,14 +231,13 @@ export function RelayHome() {
         project={current?.title ?? gt`Workspace`}
         filter={(name) => {
           toggleAgent(name);
-          if (side) closePanel();
         }}
-        side={side}
+        first={first}
         groupId={conversationId(t)}
         connected={connected}
         reviewChanges={() => reveal({ tab: "changes", thread: t.id })}
         openPanel={() => reveal({ tab: "thread", thread: t.id })}
-        conversation={Boolean(side)}
+
         bookmarked={saved.includes(key)}
         toggleBookmark={() =>
           setSaved((prev) =>
@@ -250,354 +252,419 @@ export function RelayHome() {
   const timeline = home ? feedConversations(entries, links) : entries.map((t) => [t]);
   return (
     <TeamContext value={team}>
-      {sidebar(
-        <>
-          <SidebarChromeHeader isElectron={isElectron} />
-          <SidebarContent onClick={() => setOpenMobile(false)}>
-            <div className="flex flex-col gap-0.5 px-(--sidebar-content-inset)">
-              <SidebarMenuButton isActive={home} onClick={() => show("Home")}>
-                <House />
-                <T>Home</T>
-              </SidebarMenuButton>
-              <SidebarMenuButton
-                isActive={view === "needs-you"}
-                onClick={() => show("needs-you")}
-                aria-label={gt`Notifications`}
-              >
-                <Bell />
-                <T>Notifications</T>
-                {needs > 0 && (
-                  <span className="ml-auto text-xs text-muted-foreground">{needs}</span>
-                )}
-              </SidebarMenuButton>
-              <SidebarMenuButton isActive={view === "Messages"} onClick={() => show("Messages")}>
-                <Mail />
-                <T>Messages</T>
-              </SidebarMenuButton>
-              <SidebarMenuButton isActive={view === "Agents"} onClick={() => show("Agents")}>
-                <UsersRound />
-                <T>Agents</T>
-              </SidebarMenuButton>
-              <SidebarMenuButton isActive={view === "Bookmarks"} onClick={() => show("Bookmarks")}>
-                <Bookmark />
-                <T>Bookmarks</T>
-              </SidebarMenuButton>
-              <div className="mx-2 my-2 h-px bg-sidebar-border" />
-              <SidebarMenuButton render={<Link to="/workspace" />}>
-                <PanelsTopLeft />
-                <T>Workspace</T>
-              </SidebarMenuButton>
-              <SidebarMenuButton render={<Link to="/usage" />}>
-                <ChartNoAxesColumn />
-                <T>Usage</T>
-              </SidebarMenuButton>
-              <SidebarMenuButton
-                onClick={() => {
-                  showApps(true);
-                  setOpenMobile(false);
-                }}
-                disabled={!machine}
-              >
-                <Blocks />
-                <T>Connected apps</T>
-              </SidebarMenuButton>
-              <SidebarMenuButton render={<Link to="/settings/providers" />}>
-                <Settings />
-                <T>Settings</T>
-              </SidebarMenuButton>
-            </div>
-          </SidebarContent>
-          <SidebarFooter>
-            <SidebarMenuButton
-              size="lg"
-              render={<Link to="/settings/connections" />}
-              aria-label={gt`Connections`}
-              onClick={() => setOpenMobile(false)}
-            >
-              <UserRound />
-              <span className="min-w-0 truncate">
-                <T>My workspace</T>
-                <small className="block text-xs text-muted-foreground">
-                  {online.length ? gt`Connected` : gt`Offline`}
-                </small>
-              </span>
-              <ChevronRight className="ml-auto" />
-            </SidebarMenuButton>
-          </SidebarFooter>
-        </>,
-      )}
-      <SidebarInset className="h-dvh min-h-0 overflow-hidden" aria-label={gt`Relay`}>
-        <div className={styles["relay-home"]}>
-          <div
-            className={styles["relay-grid"]}
-            style={width === null ? undefined : { ["--relay-panel-width" as string]: width + "px" }}
-            data-panel={
-              !current || activeDesk?.visible === false ? "hidden" : activeDesk ? "open" : "auto"
-            }
-            data-detail={Boolean(panel.path || panel.tab === "thread")}
-          >
-            <section className={styles["feed"]}>
-              <WorkspacePageHeader electron={isElectron} className="border-b border-border">
-                {(!home || hasFilters) && (
-                  <Button
-                    variant="ghost"
-                    size="icon-sm"
-                    aria-label={gt`Back to feed`}
-                    onClick={() => show(agentName && view === "Agents" ? "Agents" : "Home")}
-                  >
-                    <ArrowLeft />
-                  </Button>
-                )}
-                <h1 className="shrink-0 truncate text-sm font-medium max-w-30">
-                  {view === "Agents" && agentName
-                    ? agentName
-                    : view === "needs-you"
-                      ? gt`Notifications`
-                      : labels[view]}
-                </h1>
-                {view === "Messages" && (
-                  <Button
-                    size="sm"
-                    variant="secondary"
-                    disabled={starting}
-                    onClick={() => void newChat()}
-                  >
-                    <SquarePen />
-                    <span className={styles["chat-action-label"]}>
-                      <T>New chat</T>
-                    </span>
-                  </Button>
-                )}
-                <div className={styles["repo-picker"]}>
-                  {current && (
-                    <label aria-description={current.workspaceRoot}>
-                      <ProjectFavicon project={current} className="size-3.5 shrink-0" />
-                      <span>{current.title}</span>
-                      <ChevronDown size={13} />
-                      <select
-                        aria-label={gt`Repository`}
-                        value={repo}
-                        onChange={(e) => selectProject(e.target.value)}
-                      >
-                        {projects.map((p) => (
-                          <option key={projectKey(p)} value={projectKey(p)}>
-                            {p.title} · {p.workspaceRoot}
-                          </option>
-                        ))}
-                      </select>
-                    </label>
+      <RelayMessages value={messages}>
+        {sidebar(
+          <>
+            <SidebarChromeHeader isElectron={isElectron} />
+            <SidebarContent onClick={() => setOpenMobile(false)}>
+              <div className="flex flex-col gap-0.5 px-(--sidebar-content-inset)">
+                <SidebarMenuButton isActive={home} onClick={() => show("Home")}>
+                  <House />
+                  <T>Home</T>
+                </SidebarMenuButton>
+                <SidebarMenuButton
+                  isActive={view === "needs-you"}
+                  onClick={() => show("needs-you")}
+                  aria-label={gt`Notifications`}
+                >
+                  <Bell />
+                  <T>Notifications</T>
+                  {needs > 0 && (
+                    <span className="ml-auto text-xs text-muted-foreground">{needs}</span>
                   )}
-                  <Button
-                    size={current ? "icon-sm" : "sm"}
-                    variant="ghost"
-                    aria-label={gt`Add repository`}
-                    onClick={addRepository}
-                  >
-                    <Plus />
-                    {!current && <T>Add repository</T>}
-                  </Button>
-                </div>
-                {view !== "Bookmarks" && (view !== "Agents" || agentName) && (
-                  <Button
-                    variant="ghost"
-                    size="icon-sm"
-                    aria-label={gt`Search tasks`}
-                    aria-pressed={searching}
-                    onClick={() => {
-                      setSearching(!searching);
-                      setQuery("");
-                    }}
-                  >
-                    <Search />
-                  </Button>
-                )}
-                {current && (
-                  <div className={styles["open-panel"]}>
+                </SidebarMenuButton>
+                <SidebarMenuButton isActive={view === "Messages"} onClick={() => show("Messages")}>
+                  <Mail />
+                  <T>Messages</T>
+                </SidebarMenuButton>
+                <SidebarMenuButton isActive={view === "Agents"} onClick={() => show("Agents")}>
+                  <UsersRound />
+                  <T>Agents</T>
+                </SidebarMenuButton>
+                <SidebarMenuButton
+                  isActive={view === "Bookmarks"}
+                  onClick={() => show("Bookmarks")}
+                >
+                  <Bookmark />
+                  <T>Bookmarks</T>
+                </SidebarMenuButton>
+                <div className="mx-2 my-2 h-px bg-sidebar-border" />
+                <SidebarMenuButton render={<Link to="/workspace" />}>
+                  <PanelsTopLeft />
+                  <T>Workspace</T>
+                </SidebarMenuButton>
+                <SidebarMenuButton render={<Link to="/usage" />}>
+                  <ChartNoAxesColumn />
+                  <T>Usage</T>
+                </SidebarMenuButton>
+                <SidebarMenuButton
+                  onClick={() => {
+                    showApps(true);
+                    setOpenMobile(false);
+                  }}
+                  disabled={!machine}
+                >
+                  <Blocks />
+                  <T>Connected apps</T>
+                </SidebarMenuButton>
+                <SidebarMenuButton render={<Link to="/settings/providers" />}>
+                  <Settings />
+                  <T>Settings</T>
+                </SidebarMenuButton>
+              </div>
+            </SidebarContent>
+            <SidebarFooter>
+              <SidebarMenuButton
+                size="lg"
+                render={<Link to="/settings/connections" />}
+                aria-label={gt`Connections`}
+                onClick={() => setOpenMobile(false)}
+              >
+                <UserRound />
+                <span className="min-w-0 truncate">
+                  {ownerName}
+                  <small className="block text-xs text-muted-foreground">
+                    {online.length ? gt`Connected` : gt`Offline`}
+                  </small>
+                </span>
+                <ChevronRight className="ml-auto" />
+              </SidebarMenuButton>
+            </SidebarFooter>
+          </>,
+        )}
+        <SidebarInset className="h-dvh min-h-0 overflow-hidden" aria-label={gt`Relay`}>
+          <div className={styles["relay-home"]}>
+            <div
+              className={styles["relay-grid"]}
+              style={
+                width === null ? undefined : { ["--relay-panel-width" as string]: width + "px" }
+              }
+              data-panel={
+                !current || activeDesk?.visible === false ? "hidden" : activeDesk ? "open" : "auto"
+              }
+              data-detail={Boolean(panel.path || panel.tab === "thread")}
+            >
+              <section className={styles["feed"]}>
+                <WorkspacePageHeader electron={isElectron} className="border-b border-border">
+                  {(!home || hasFilters) && (
                     <Button
                       variant="ghost"
                       size="icon-sm"
-                      aria-label={gt`Repository dashboard`}
-                      onClick={() => reveal(panel)}
+                      aria-label={chatting ? gt`Messages` : gt`Back to feed`}
+                      onClick={() =>
+                        show(
+                          chatting
+                            ? "Messages"
+                            : agentName && view === "Agents"
+                              ? "Agents"
+                              : "Home",
+                        )
+                      }
                     >
-                      <PanelRightOpen />
+                      <ArrowLeft />
+                    </Button>
+                  )}
+                  <h1 className="shrink-0 truncate text-sm font-medium max-w-30">
+                    {view === "Agents" && agentName
+                      ? agentName
+                      : view === "needs-you"
+                        ? gt`Notifications`
+                        : labels[view]}
+                  </h1>
+                  {home && current && (
+                    <StopSwarm project={current} threads={threads} data={board.data} />
+                  )}
+                  {view === "Messages" && !chatting && (
+                    <Button
+                      size="sm"
+                      variant="secondary"
+
+                      onClick={newChat}
+                    >
+                      <SquarePen />
+                      <span className={styles["chat-action-label"]}>
+                        <T>New chat</T>
+                      </span>
+                    </Button>
+                  )}
+                  <div className={styles["repo-picker"]}>
+                    {current && (
+                      <label aria-description={current.workspaceRoot}>
+                        <ProjectFavicon project={current} className="size-3.5 shrink-0" />
+                        <span>{current.title}</span>
+                        <ChevronDown size={13} />
+                        <select
+                          aria-label={gt`Repository`}
+                          value={repo}
+                          onChange={(e) => selectProject(e.target.value)}
+                        >
+                          {projects.map((p) => (
+                            <option key={projectKey(p)} value={projectKey(p)}>
+                              {p.title} · {p.workspaceRoot}
+                            </option>
+                          ))}
+                        </select>
+                      </label>
+                    )}
+                    <Button
+                      size={current ? "icon-sm" : "sm"}
+                      variant="ghost"
+                      aria-label={gt`Add repository`}
+                      onClick={addRepository}
+                    >
+                      <Plus />
+                      {!current && <T>Add repository</T>}
                     </Button>
                   </div>
-                )}
-              </WorkspacePageHeader>
-              {searching && (
-                <div className="shrink-0 border-b border-border px-4">
-                  <label className={styles["relay-search"]}>
-                    <Search size={15} />
-                    <input
-                      type="search"
-                      onKeyDown={(e) => {
-                        if (e.key === "Escape") {
-                          setSearching(false);
-                          setQuery("");
-                        }
-                      }}
+                  {!chatting && view !== "Bookmarks" && (view !== "Agents" || agentName) && (
+                    <Button
+                      variant="ghost"
+                      size="icon-sm"
                       aria-label={gt`Search tasks`}
-                      placeholder={gt`Search`}
-                      value={query}
-                      onChange={(e) => {
-                        setQuery(e.target.value);
-                        setLimit(20);
-                        scroller.current?.scrollTo(0, 0);
+                      aria-pressed={searching}
+                      onClick={() => {
+                        setSearching(!searching);
+                        setQuery("");
                       }}
-                    />
-                  </label>
-                </div>
-              )}
-              <div className={styles["relay-timeline"]} ref={scroller}>
-                <div className={styles["timeline-inner"]}>
-                  <div hidden={!home}>
-                    <NewTask
-                      inline
-                      key={repo}
-                      initialProject={repo}
-                      projects={projects}
-                      assigned={assigned}
-                    />
+                    >
+                      <Search />
+                    </Button>
+                  )}
+                  {current && (
+                    <div className={styles["open-panel"]}>
+                      <Button
+                        variant="ghost"
+                        size="icon-sm"
+                        aria-label={gt`Repository dashboard`}
+                        onClick={() => reveal(panel)}
+                      >
+                        <PanelRightOpen />
+                      </Button>
+                    </div>
+                  )}
+                </WorkspacePageHeader>
+                {searching && (
+                  <div className="shrink-0 border-b border-border px-4">
+                    <label className={styles["relay-search"]}>
+                      <Search size={15} />
+                      <input
+                        type="search"
+                        onKeyDown={(e) => {
+                          if (e.key === "Escape") {
+                            setSearching(false);
+                            setQuery("");
+                          }
+                        }}
+                        aria-label={gt`Search tasks`}
+                        placeholder={gt`Search`}
+                        value={query}
+                        onChange={(e) => {
+                          setQuery(e.target.value);
+                          setLimit(20);
+                          scroller.current?.scrollTo(0, 0);
+                        }}
+                      />
+                    </label>
                   </div>
-                  {hasFilters && view !== "Agents" && (
-                    <div className={styles["relay-filter"]}>
-                      <span>{[agentName, query].filter(Boolean).join(" · ")}</span>
-                      <button className={styles["relay-text-button"]} onClick={() => show(view)}>
-                        <T>Clear</T>
-                      </button>
-                    </div>
-                  )}
-                  {view === "Messages" && chatFailed && (
-                    <p className="p-4 text-sm text-destructive" role="alert">
-                      <T>Could not open chat. Check the repository connection.</T>
-                    </p>
-                  )}
-                  {view === "Bookmarks" && current && (
-                    <Library
-                      key={repo}
-                      project={current}
-                      count={entries.length}
-                      compose={setComposer}
-                      apps={() => showApps(true)}
-                    />
-                  )}
-                  {view === "Agents" && current && (
-                    <AgentDirectory
-                      key={repo}
-                      repo={repo}
-                      threads={threads}
-                      profileName={agentName}
-                      mention={setComposer}
-                      view={(name) => show("Agents", name)}
-                    />
-                  )}
-                  {(view === "Agents" && !agentName && current) ||
-                  (view === "Bookmarks" && current && !entries.length) ? null : !loaded &&
-                    !entries.length ? (
-                    <div className={styles["relay-empty"]}>
-                      <LoaderCircle className="animate-spin" size={16} />
-                      <T>Connecting…</T>
-                    </div>
-                  ) : !entries.length ? (
-                    <div className={styles["relay-empty"]}>
-                      {!current ? (
-                        <Button variant="outline" onClick={addRepository}>
-                          <Plus />
-                          <T>Add repository</T>
-                        </Button>
-                      ) : hasFilters ? (
-                        gt`No matching tasks`
-                      ) : view === "needs-you" ? (
-                        gt`You’re caught up`
-                      ) : view === "Messages" ? (
-                        <T>Ask a question or start a task with one model.</T>
-                      ) : (
-                        gt`Agent updates will appear here.`
-                      )}
-                    </div>
+                )}
+                {chatting &&
+                  chat &&
+                  current &&
+                  (chat.id ? (
+                    selectedChat ? (
+                      <RelayThread
+                        thread={selectedChat}
+                        changes={() => reveal({ tab: "changes", thread: selectedChat.id })}
+                      />
+                    ) : (
+                      <p className="p-4 text-sm text-muted-foreground">
+                        <T>Loading…</T>
+                      </p>
+                    )
                   ) : (
-                    timeline.slice(0, limit).map((bundle) => {
-                      const t = bundle[0]!;
-                      const key = keyOf(t);
-                      return view === "Messages" ? (
-                        <Link
-                          className={styles["relay-conversation"]}
-                          key={key}
-                          to="/$environmentId/$threadId"
-                          params={{ environmentId: t.environmentId, threadId: t.id }}
-                        >
-                          <MessageCircle size={17} />
-                          <span className="min-w-0 flex-1">
-                            <strong>{t.title}</strong>
-                            <small>
-                              {t.runtime?.providerName ?? t.providerInstanceId} ·{" "}
-                              {t.modelSelection.model}
-                            </small>
-                          </span>
-                          <span className="text-xs text-muted-foreground">
-                            <PostTime timestamp={activityTime(t)} />
-                          </span>
-                          <ChevronRight size={16} />
-                        </Link>
-                      ) : (
-                        <Fragment key={home ? (conversationId(t) ?? key) : key}>
-                          {bundle.map((entry, index) =>
-                            post(entry, undefined, index < bundle.length - 1),
-                          )}
-                        </Fragment>
-                      );
-                    })
-                  )}
-                  {(view !== "Agents" || agentName) && timeline.length > limit && (
-                    <button className={styles["load-more"]} onClick={() => setLimit(limit + 20)}>
-                      <T>Show more</T>
-                    </button>
-                  )}
+                    <div className="flex min-h-0 flex-1 flex-col justify-center overflow-auto scrollbar-gutter-both">
+                      <div className="mx-auto w-full max-w-3xl">
+                        <h2 className="text-center text-lg">
+                          <T>New chat</T>
+                        </h2>
+                        <NewTask
+                          key={"chat" + repo}
+                          initialProject={repo}
+                          inline
+                          projects={projects}
+                          assigned={assigned}
+                          solo={(id) => setChat({ repo, id })}
+                        />
+                      </div>
+                    </div>
+                  ))}
+                <div hidden={!!chatting} className={styles["relay-timeline"]} ref={scroller}>
+                  <div className={styles["timeline-inner"]}>
+                    <div hidden={!home}>
+                      <NewTask
+                        inline
+                        key={repo}
+                        initialProject={repo}
+                        projects={projects}
+                        assigned={assigned}
+                      />
+                    </div>
+                    {hasFilters && view !== "Agents" && (
+                      <div className={styles["relay-filter"]}>
+                        <span>{[agentName, query].filter(Boolean).join(" · ")}</span>
+                        <button className={styles["relay-text-button"]} onClick={() => show(view)}>
+                          <T>Clear</T>
+                        </button>
+                      </div>
+                    )}
+                    {home && current && (
+                      <BoardFeed
+                        key={repo}
+                        saved={saved}
+                        toggle={(key) =>
+                          setSaved((prev) =>
+                            prev.includes(key) ? prev.filter((id) => id !== key) : [...prev, key],
+                          )
+                        }
+                        changes={(id) => reveal({ tab: "changes", thread: id })}
+                        project={current}
+                        data={board.data}
+                        error={board.error}
+                        threads={threads}
+                        query={search}
+                        filter={agentName}
+                        open={(id) => reveal({ tab: "thread", thread: id })}
+                      />
+                    )}
+                    {view === "Bookmarks" && current && (
+                      <Library
+                        key={repo}
+                        project={current}
+                        count={entries.length}
+                        compose={setComposer}
+                        apps={() => showApps(true)}
+                      />
+                    )}
+                    {view === "Agents" && current && (
+                      <AgentDirectory
+                        key={repo}
+                        repo={repo}
+                        threads={threads}
+                        profileName={agentName}
+                        mention={setComposer}
+                        view={(name) => show("Agents", name)}
+                      />
+                    )}
+                    {(home && board.data.messages.length > 0 && !entries.length) ||
+                    (view === "Agents" && !agentName && current) ||
+                    (view === "Bookmarks" && current && !entries.length) ? null : !loaded &&
+                      !entries.length ? (
+                      <div className={styles["relay-empty"]}>
+                        <LoaderCircle className="animate-spin" size={16} />
+                        <T>Connecting…</T>
+                      </div>
+                    ) : !entries.length ? (
+                      <div className={styles["relay-empty"]}>
+                        {!current ? (
+                          <Button variant="outline" onClick={addRepository}>
+                            <Plus />
+                            <T>Add repository</T>
+                          </Button>
+                        ) : hasFilters ? (
+                          gt`No matching tasks`
+                        ) : view === "needs-you" ? (
+                          gt`You’re caught up`
+                        ) : view === "Messages" ? (
+                          <T>Ask a question or start a task with one model.</T>
+                        ) : (
+                          gt`Agent updates will appear here.`
+                        )}
+                      </div>
+                    ) : (
+                      timeline.slice(0, limit).map((bundle) => {
+                        const t = bundle[0]!;
+                        const key = keyOf(t);
+                        return view === "Messages" ? (
+                          <button
+                            className={styles["relay-conversation"]}
+                            key={key}
+                            onClick={() => {
+                              setSearching(false);
+                              setChat({ repo, id: t.id });
+                            }}
+                          >
+                            <MessageCircle size={17} />
+                            <span className="min-w-0 flex-1">
+                              <strong>{t.title}</strong>
+                              <small>
+                                {t.runtime?.providerName ?? t.providerInstanceId} ·{" "}
+                                {t.modelSelection.model}
+                              </small>
+                            </span>
+                            <span className="text-xs text-muted-foreground">
+                              <PostTime timestamp={activityTime(t)} />
+                            </span>
+                            <ChevronRight size={16} />
+                          </button>
+                        ) : (
+                          <Fragment key={home ? (conversationId(t) ?? key) : key}>
+                            {bundle.map((entry, index) =>
+                              post(entry, index === 0, index < bundle.length - 1),
+                            )}
+                          </Fragment>
+                        );
+                      })
+                    )}
+                    {(view !== "Agents" || agentName) && timeline.length > limit && (
+                      <button className={styles["load-more"]} onClick={() => setLimit(limit + 20)}>
+                        <T>Show more</T>
+                      </button>
+                    )}
+                  </div>
                 </div>
-              </div>
-            </section>
-            {current && activeDesk?.visible !== false && (
-              <aside className={styles["relay-rail"]} aria-label={gt`Repository dashboard`}>
-                <PanelResize save={saveWidth} />
-                <Dashboard
-                  key={repo}
-                  project={current}
-                  threads={threads}
-                  panel={panel}
-                  show={reveal}
-                  close={closePanel}
-                  renderThread={post}
-                  ask={setComposer}
-                  allAgents={() => {
-                    show("Agents");
-                    closePanel();
-                  }}
-                />
-              </aside>
+              </section>
+              {current && activeDesk?.visible !== false && (
+                <aside className={styles["relay-rail"]} aria-label={gt`Repository dashboard`}>
+                  <PanelResize save={saveWidth} />
+                  <Dashboard
+                    key={repo}
+                    project={current}
+                    threads={threads}
+                    panel={panel}
+                    show={reveal}
+                    close={closePanel}
+                    ask={setComposer}
+                    allAgents={() => {
+                      show("Agents");
+                      closePanel();
+                    }}
+                  />
+                </aside>
+              )}
+            </div>
+            {apps && machine && (
+              <ConnectedApps
+                environmentId={machine}
+                project={current ?? undefined}
+                close={() => showApps(false)}
+              />
+            )}
+            {composer && (
+              <NewTask
+                {...(typeof composer === "string"
+                  ? { initialText: composer }
+                  : "text" in composer
+                    ? { initialText: composer.text, initialChoices: composer.choices }
+                    : { initialAgent: composer })}
+                initialProject={repo}
+                projects={projects}
+                close={() => setComposer(null)}
+                assigned={assigned}
+              />
             )}
           </div>
-          {apps && machine && (
-            <ConnectedApps
-              environmentId={machine}
-              project={current ?? undefined}
-              close={() => showApps(false)}
-            />
-          )}
-          {composer && (
-            <NewTask
-              {...(typeof composer === "string"
-                ? { initialText: composer }
-                : "text" in composer
-                  ? { initialText: composer.text, initialChoices: composer.choices }
-                  : { initialAgent: composer })}
-              initialProject={repo}
-              projects={projects}
-              close={() => setComposer(null)}
-              assigned={assigned}
-            />
-          )}
-        </div>
-      </SidebarInset>
+        </SidebarInset>
+      </RelayMessages>
     </TeamContext>
   );
 }

@@ -41,7 +41,9 @@ function ProfileEditor({
   const [paused, setPaused] = useState(profile?.paused ?? false);
   const handle = name.trim().toLowerCase();
   const invalid = !/^[a-z][a-z0-9_]{0,23}$/.test(handle);
-  const used = !profile && team.history.some((a) => a.handle === handle);
+  const used =
+    !profile &&
+    (["karan", "home"].includes(handle) || team.history.some((a) => a.handle === handle));
   return (
     <Dialog
       open

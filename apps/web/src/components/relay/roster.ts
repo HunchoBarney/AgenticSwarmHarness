@@ -3,6 +3,7 @@ import * as Schema from "effect/Schema";
 import { assistant, relayPeers, type RelayAgent } from "@t3tools/client-runtime/relay-feed";
 import { readLocalStorageValue, useLocalStorage } from "../../hooks/useLocalStorage";
 
+export const ownerName = "Karan";
 const Profile = Schema.Struct({
   name: Schema.String,
   instructions: Schema.String,

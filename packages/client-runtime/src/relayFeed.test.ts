@@ -10,6 +10,8 @@ import {
   feedConversations,
   relayAgents,
   relayPost,
+  boardRecipients,
+  soloTurn,
   taskTitle,
   relayMentions,
   mentionAt,
@@ -220,6 +222,10 @@ describe("Relay discussion transport", () => {
       createdAt: "2026-06-20T12:00:00Z",
       groupId: "relay-group",
     };
+    const solo = soloTurn({ ...input, request: "@Maya Can you explain this?" });
+    expect(solo.message.text).toBe("@Maya Can you explain this?");
+    expect(solo.bootstrap?.createThread?.group).toBeUndefined();
+    expect(solo.bootstrap?.createThread?.title).toBe("@Maya Can you explain this?");
     const first = discussionTurn({
       ...input,
       resume: false,
@@ -318,4 +324,28 @@ it("reports architecture from tracked project evidence", () => {
     entry: "",
     scripts: [],
   });
+});
+
+it("publishes to every enabled peer by default and only wakes the named peers when addressed", () => {
+  expect(boardRecipients("Review #41", relayPeers)).toEqual(relayPeers.map((a) => a.name));
+  expect(boardRecipients("Ask @Ethan with @maya @Ethan", relayPeers)).toEqual(["Ethan", "Maya"]);
+  expect(boardRecipients("Only code `@Ethan`", relayPeers.slice(0, 2))).toEqual(["Pixel", "Atlas"]);
+  expect(boardRecipients("Anyone?", [])).toEqual([]);
+});
+
+it("wakes agents with a SwarmChat reference and requires a fresh read of the public thread", () => {
+  const board = { root: "abcd:1", id: "abcd:3", command: "swarmchat", invited: ["Maya", "Rowan"] };
+  const prompt = taskPrompt(
+    { speaker: "Maya", open: true, queue: [], remaining: 0 },
+    "This is a private test sentence",
+    "stale copy",
+    undefined,
+    board,
+  );
+  expect(prompt).toContain("swarmchat home abcd:1");
+  expect(prompt).toContain("send '#home' 'your update' --reply-to abcd:1");
+  expect(prompt).toContain("post abcd:3");
+  expect(prompt).not.toContain("This is a private test sentence");
+  expect(prompt).not.toContain("stale copy");
+  expect(readTask(prompt).request).toBe("SwarmChat #home · abcd:3");
 });

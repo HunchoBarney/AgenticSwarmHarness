@@ -38,6 +38,7 @@ final class Relay: NSObject, NSApplicationDelegate, NSWindowDelegate, WKNavigati
         if !smoke { window.setFrameAutosaveName("Relay") }
         let config = WKWebViewConfiguration()
         config.applicationNameForUserAgent = "RelayMac/1.0"
+        config.userContentController.addScriptMessageHandler(SwarmChatBridge(), contentWorld: .page, name: "relayBoard")
         if smoke { config.websiteDataStore = .nonPersistent() }
         page = WKWebView(frame: .zero, configuration: config)
         page.navigationDelegate = self
@@ -247,6 +248,7 @@ final class Relay: NSObject, NSApplicationDelegate, NSWindowDelegate, WKNavigati
 
     func webViewWebContentProcessDidTerminate(_ webView: WKWebView) { webView.reload() }
 
+    private var checkingBoard = false
     private func checkRender() {
         let check = """
         !!document.querySelector('main[aria-label="Relay"]') ||
@@ -254,8 +256,21 @@ final class Relay: NSObject, NSApplicationDelegate, NSWindowDelegate, WKNavigati
         """
         page.evaluateJavaScript(check) { result, _ in
             if result as? Bool == true {
-                print("Relay rendered its app in WebKit.")
-                NSApp.terminate(nil)
+                guard !self.checkingBoard else { return }
+                self.checkingBoard = true
+                let checkBoard = """
+                const request = JSON.stringify({repo: "smoke", op: "read", agents: ["Maya"]});
+                const reply = await window.webkit.messageHandlers.relayBoard.postMessage(request);
+                return Array.isArray(JSON.parse(reply).value.messages);
+                """
+                self.page.callAsyncJavaScript(checkBoard, arguments: [:], in: nil, in: .page) { result in
+                    if case .success(let value) = result, value as? Bool == true {
+                        print("Relay rendered in WebKit and connected to SwarmChat.")
+                        NSApp.terminate(nil)
+                    } else {
+                        self.fail("SwarmChat bridge failed.")
+                    }
+                }
             } else {
                 DispatchQueue.main.asyncAfter(deadline: .now() + 0.4) { self.checkRender() }
             }

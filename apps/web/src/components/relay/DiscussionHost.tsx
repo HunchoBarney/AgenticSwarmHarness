@@ -20,6 +20,7 @@ import { newMessageId, newThreadId, randomUUID } from "../../lib/utils";
 import { useOrchestrationCommand } from "../../state/use-orchestration-command";
 import { startComposerTurn } from "../../state/threads";
 import { readTeam, useTeam } from "./roster";
+import { BoardReporters } from "./Swarm";
 import { toastManager } from "../ui/toast";
 
 // Only routing identifiers live here. Requests, attachments, results, approvals
@@ -244,9 +245,14 @@ function canResume(prior: EnvironmentThreadShell, source: EnvironmentThreadShell
 export function DiscussionHost() {
   const active = useDiscussions();
   const connected = useConnectedEnvironmentIds();
-  return active.map((entry) =>
-    connected.includes(entry.environmentId) ? (
-      <DiscussionWatcher key={entry.messageId} entry={entry} />
-    ) : null,
+  return (
+    <>
+      <BoardReporters />
+      {active.map((entry) =>
+        connected.includes(entry.environmentId) ? (
+          <DiscussionWatcher key={entry.messageId} entry={entry} />
+        ) : null,
+      )}
+    </>
   );
 }

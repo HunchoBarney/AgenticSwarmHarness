@@ -42,6 +42,8 @@ test -L "$app/Runtime"
 mkdir -p "$HOME/Code/X Style Coding Harness"
 # Move the app out of its download folder to prove it is self-contained.
 mv "$temp/Relay/Relay.app" "$temp/Relay.app"
+swarm="$temp/Relay.app/Contents/Resources/Runtime/SwarmChat"
+"$swarm/python/bin/python3" -I -B scripts/relay/test-swarm.py "$swarm/swarm.py"
 "$temp/Relay.app/Contents/MacOS/Relay" --relay-smoke
 "$app/Runtime/t3" --version
 "$app/Runtime/t3" --base-dir "$HOME/state" --host 127.0.0.1 --port 39158 \

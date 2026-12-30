@@ -23,6 +23,7 @@ mkdir -p "$app/Runtime/client"
 tar -xzf "$runtime" --strip-components=1 --exclude='*/client' -C "$app/Runtime"
 # Preserve all runtime modules and licenses. Source maps are developer artifacts.
 cp -R apps/web/dist/. "$app/Runtime/client/"
+bash scripts/relay/package-swarm.sh "$app/Runtime/SwarmChat"
 find "$app/Runtime/client" -type f -name '*.map' -delete
 rm -rf "$app/Runtime/client/.vite"
 test -s "$app/Runtime/client/third-party-licenses.json"

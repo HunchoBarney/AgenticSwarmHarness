@@ -14,6 +14,7 @@ import {
   GitBranch,
   MessageCircle,
   PanelRightOpen,
+  Square,
   X,
 } from "lucide-react";
 import { scopeThreadRef } from "@t3tools/client-runtime/environment";
@@ -41,15 +42,16 @@ import { useOrchestrationCommand } from "../../state/use-orchestration-command";
 import { useAssetUrlState } from "../../assets/assetUrls";
 import { newMessageId } from "../../lib/utils";
 import { PullRequestGlyph } from "../pullRequest/pullRequestIcons";
-import { PostText, PostTime } from "./PostText";
+import { ExpandableText, PostText, PostTime } from "./PostText";
 import { Menu, MenuPopup, MenuItem, MenuSeparator, MenuTrigger } from "../ui/menu";
 import { SharedTooltipTrigger } from "../ui/shared-tooltip";
-import { TeamContext } from "./roster";
+import { TeamContext, ownerName } from "./roster";
 import { Button } from "../ui/button";
 import { ComposerSurface, composerMainSurfaceClassName } from "../chat/ComposerSurface";
 import { ComposerPrimaryActions } from "../chat/ComposerPrimaryActions";
 import { ReplyTools, useComposerChoices } from "./ComposerTools";
-import type { SideDraft } from "./Dashboard";
+import { RelayMessages } from "../chat/relayMessages";
+import { useInterrupt, isActive } from "./Swarm";
 import { MentionInput } from "./MentionInput";
 import { stopDiscussion, useStartDiscussion, useDiscussions } from "./DiscussionHost";
 import { useRelayLabels, Avatar } from "./Identity";
@@ -59,8 +61,7 @@ type CardProps = {
   project: string;
   repository: EnvironmentProject | undefined;
   bookmarked: boolean;
-  conversation: boolean;
-  side: SideDraft | undefined;
+  first: boolean;
   groupId: string | undefined;
   connected: boolean;
   reviewChanges: () => void;
@@ -72,13 +73,13 @@ type CardProps = {
 export function Post(props: CardProps) {
   // Each mounted thread projection subscribes to updates from the server. Detach readers that scroll away.
   const gt = useGT();
+  const messages = use(RelayMessages);
   const labels = useRelayLabels();
   const element = useRef<HTMLElement>(null);
   const [visible, setVisible] = useState(false);
-  const [writing, setWriting] = useState(props.conversation);
-  const [inlineDraft, setInlineDraft] = useState("");
-  const draft = props.side?.value ?? inlineDraft;
-  const setDraft = props.side?.edit ?? setInlineDraft;
+  const [writing, setWriting] = useState(false);
+  const [draft, setDraft] = useState("");
+  const interrupt = useInterrupt();
   const [choices, change] = useComposerChoices();
   const [notice, setNotice] = useState("");
   const [error, setError] = useState("");
@@ -149,15 +150,6 @@ export function Post(props: CardProps) {
   const latestRequest = projection?.messages.findLast(
     (m) => m.role === "user" && !m.senderThreadId,
   );
-  const history = props.conversation
-    ? projection?.messages.filter(
-        (m) =>
-          m.role !== "system" &&
-          m.text.trim() &&
-          m.id !== post?.revision &&
-          !(m === latestRequest && (post?.followUp || !post?.revision)),
-      )
-    : null;
   const startPeer = useStartDiscussion();
   const exchange = useDiscussions().find(
     (d) =>
@@ -167,7 +159,8 @@ export function Post(props: CardProps) {
   );
   const original = projection?.messages.find((m) => m.role === "user" && !m.senderThreadId);
   const shared = original && agent ? readTask(original.text) : null;
-  const allowMentions = !!agent && !simple && (!props.conversation || !!props.side);
+  const prompt = shared?.request.startsWith("SwarmChat #home · ") ? title : shared?.request;
+  const allowMentions = !!agent && !simple;
   const addressed = allowMentions ? relayMentions(draft, team.agents) : [];
   const pausedMention =
     allowMentions &&
@@ -239,7 +232,7 @@ export function Post(props: CardProps) {
       } else {
         setDraft("");
         change({});
-        setWriting(props.conversation);
+        setWriting(false);
         setNotice(simple ? gt`Answer sent` : working ? gt`Follow-up queued` : gt`Reply sent`);
       }
     } catch (err) {
@@ -249,60 +242,43 @@ export function Post(props: CardProps) {
     busy.current = false;
   }
   const replyContext =
-    !props.conversation && latestRequest && latestRequest !== original && !post?.followUp
-      ? readTask(latestRequest.text).request
+    latestRequest && latestRequest !== original && !post?.followUp
+      ? (messages?.get(latestRequest.id) ?? readTask(latestRequest.text).request)
       : null;
-  const content = excerpt || (post?.image ? "" : shared?.request || title);
+  const update = projection?.messages.find((m) => m.id === post?.revision);
   const openSide = gt`Open side thread for ${{ name }}`;
   const openWorkspace = gt`Open thread ${{ title }}`;
   const bookmarkLabel = bookmarked ? gt`Remove bookmark` : gt`Bookmark`;
   const replyLabel = gt`Reply to ${{ name }}`;
-  const collapsed = !props.side && content.length > 420;
+
   return (
     <article
       className={styles["relay-post"]}
       ref={element}
-      data-side={Boolean(props.side)}
+
       data-connected={props.connected}
     >
-      {history?.map((m) => {
-        const own = m.role === "user" && !m.senderThreadId;
-        const text = own && agent ? readTask(m.text).request : m.text;
-        return (
-          <div className={styles["post-history"]} key={m.id}>
-            {own ? (
-              <span className={styles["post-you"]}>
-                <UserRound size={17} />
-              </span>
-            ) : (
-              <Avatar agent={agent ?? assistant} size={30} />
-            )}
-            <div className="min-w-0 flex-1">
-              <header>
-                <strong>{own ? gt`You` : name}</strong>
-                <span>·</span>
-                <PostTime timestamp={DateTime.formatIso(m.createdAt)} />
-              </header>
-              <PostText text={text} />
-              {m === original && shared?.context && (
-                <details className={styles["prior-posts"]} open={shared.context.length < 420}>
-                  <summary>
-                    <T>Earlier posts</T>
-                  </summary>
-                  <PostText text={shared.context} />
-                </details>
-              )}
-            </div>
+      {props.first && original && (
+        <div className={styles["post-history"]}>
+          <span className={styles["post-you"]}>
+            <UserRound size={17} />
+          </span>
+          <div className="min-w-0 flex-1">
+            <header>
+              <strong>{ownerName}</strong> ·{" "}
+              <PostTime timestamp={DateTime.formatIso(original.createdAt)} />
+            </header>
+            <ExpandableText text={messages?.get(original.id) || prompt || original.text} />
           </div>
-        );
-      })}
+        </div>
+      )}
       <div className={styles["post-line"]}>
         <button
           className={styles["post-avatar"]}
           aria-label={gt`Filter by ${{ name }}`}
           onClick={() => filter(name)}
         >
-          <Avatar agent={agent ?? assistant} size={props.conversation ? 30 : 36} />
+          <Avatar agent={agent ?? assistant} size={36} />
         </button>
         <div className={styles["post-body"]}>
           <header>
@@ -319,7 +295,9 @@ export function Post(props: CardProps) {
               <span>@{agent?.handle ?? "agent"}</span>
             </button>
             <span>·</span>
-            <PostTime timestamp={activityTime(thread)} />
+            <PostTime
+              timestamp={update ? DateTime.formatIso(update.createdAt) : activityTime(thread)}
+            />
             {state !== "completed" && (
               <span className={styles["post-state"]} data-status={state}>
                 {labels[state]}
@@ -354,12 +332,11 @@ export function Post(props: CardProps) {
                   </div>
                 </div>
                 <MenuSeparator />
-                {!props.side && (
-                  <MenuItem onClick={props.openPanel}>
-                    <PanelRightOpen />
-                    <T>Side thread</T>
-                  </MenuItem>
-                )}
+
+                <MenuItem onClick={props.openPanel}>
+                  <PanelRightOpen />
+                  <T>Side thread</T>
+                </MenuItem>
                 <MenuItem render={<Link {...link} />}>
                   <ExternalLink />
                   <T>Open thread</T>
@@ -374,36 +351,17 @@ export function Post(props: CardProps) {
           <div className={styles["post-content"]}>
             {replyContext && (
               <button className={styles["post-context"]} onClick={props.openPanel}>
-                <strong>
-                  <T>You</T>
-                </strong>
+                <strong>{ownerName}</strong>
                 <span className="truncate">{replyContext}</span>
               </button>
             )}
-            {props.side ? (
-              <PostText text={content} />
-            ) : (
-              <button
-                className={styles["post-main"]}
-                aria-label={openSide}
-                onClick={() => {
-                  if (window.getSelection()?.isCollapsed !== false) props.openPanel();
-                }}
-              >
-                <PostText text={collapsed ? content.slice(0, 420) : content} />
-                {collapsed && (
-                  <span className={styles["post-mention"]}>
-                    <T>… Show more</T>
-                  </span>
-                )}
-              </button>
-            )}
+            <ExpandableText text={excerpt} />
             {post?.followUp && (
               <div className={styles["post-context"]}>
-                <strong>
-                  <T>You</T>
-                </strong>
-                <PostText text={post.followUp} />
+                <strong>{ownerName}</strong>
+                <PostText
+                  text={(latestRequest && messages?.get(latestRequest.id)) || post.followUp}
+                />
               </div>
             )}
             {(state === "failed" || state === "limited") && (
@@ -480,44 +438,64 @@ export function Post(props: CardProps) {
               {notice}
             </small>
           )}
-          {(pr || exchange) && (
+          {(pr || exchange || isActive(thread)) && (
             <div className={styles["relay-meta"]}>
               {pr && /^https?:\/\//i.test(pr.url) && (
                 <a href={pr.url} target="_blank" rel="noreferrer">
                   <PullRequestGlyph.pullRequest size={13} /> {gt`PR #${{ number: pr.number }}`}
                 </a>
               )}
-              {exchange && (
+              {isActive(thread) ? (
                 <button
-                  className={styles["relay-text-button"]}
-                  onClick={() => stopDiscussion(exchange.messageId)}
+                  type="button"
+                  className="inline-flex items-center gap-1 text-destructive"
+                  onClick={() => {
+                    if (exchange) stopDiscussion(exchange.messageId);
+                    void interrupt(environmentId, thread.id);
+                  }}
                 >
-                  <T>Stop handoffs</T>
+                  <Square size={12} />
+                  {gt`Stop ${{ name }}`}
                 </button>
+              ) : (
+                exchange && (
+                  <button
+                    className={styles["relay-text-button"]}
+                    onClick={() => stopDiscussion(exchange.messageId)}
+                  >
+                    <T>Stop handoffs</T>
+                  </button>
+                )
               )}
             </div>
           )}
           <footer>
-            {(!props.conversation || !showInput) && (
-              <SharedTooltipTrigger
-                label={canReply ? replyLabel : gt`Open the thread for details`}
-                render={
-                  <button
-                    aria-label={replyLabel}
-                    disabled={!canReply}
-                    aria-expanded={showInput}
-                    onClick={() => {
-                      setWriting(!writing);
-                      setNotice("");
-                      requestAnimationFrame(() => input.current?.focus());
-                    }}
-                  >
-                    <MessageCircle size={16} />
-                    {!!post?.replies && <span>{post.replies}</span>}
-                  </button>
-                }
-              />
-            )}
+            <SharedTooltipTrigger
+              label={canReply ? replyLabel : gt`Open the thread for details`}
+              render={
+                <button
+                  aria-label={replyLabel}
+                  disabled={!canReply}
+                  aria-expanded={showInput}
+                  onClick={() => {
+                    setWriting(!writing);
+                    setNotice("");
+                    requestAnimationFrame(() => input.current?.focus());
+                  }}
+                >
+                  <MessageCircle size={16} />
+                  {!!post?.replies && <span>{post.replies}</span>}
+                </button>
+              }
+            />
+            <SharedTooltipTrigger
+              label={openSide}
+              render={
+                <button aria-label={openSide} onClick={props.openPanel}>
+                  <PanelRightOpen size={16} />
+                </button>
+              }
+            />
             <SharedTooltipTrigger
               label={gt`Changes`}
               render={
@@ -570,7 +548,7 @@ export function Post(props: CardProps) {
                   disabled={pending}
                   onValue={setDraft}
                   onKeyDown={(e) => {
-                    if (e.key === "Escape" && !props.conversation) setWriting(false);
+                    if (e.key === "Escape") setWriting(false);
                     if (e.key === "Enter" && !e.shiftKey && !e.nativeEvent.isComposing) {
                       e.preventDefault();
                       void send(draft);

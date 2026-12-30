@@ -8,6 +8,8 @@ import { GitBranch, Paperclip, X, ListChecks, Wrench, Blocks } from "lucide-reac
 import {
   type RelayAgent,
   availablePeers,
+  soloTurn,
+  type RelayCheckout,
   openDiscussion,
   relayMentions,
 } from "@t3tools/client-runtime/relay-feed";
@@ -32,7 +34,11 @@ import { Button } from "../ui/button";
 import { Select, SelectItem, SelectPopup, SelectTrigger, SelectValue } from "../ui/select";
 import { projectKey } from "./project";
 import { openCommandPalette } from "../../commandPaletteBus";
-import { randomUUID } from "../../lib/utils";
+import { newThreadId, newMessageId, randomUUID } from "../../lib/utils";
+import { startComposerTurn } from "../../state/threads";
+import { useOrchestrationCommand } from "../../state/use-orchestration-command";
+import type { ThreadId } from "@t3tools/contracts/baseSchemas";
+import { hasBoard, usePostBoard } from "./Swarm";
 import { useConnectedEnvironmentIds } from "../../state/environments";
 import { useQuietThreadShells } from "../../state/entities";
 import { MentionInput } from "./MentionInput";
@@ -70,6 +76,7 @@ async function prepareAttachments(
 export function NewTask({
   projects,
   initialProject,
+  solo,
   initialAgent,
   initialText = "",
   initialChoices,
@@ -79,6 +86,7 @@ export function NewTask({
 }: {
   projects: readonly EnvironmentProject[];
   initialProject: string;
+  solo?: (id: ThreadId) => void;
   initialAgent?: RelayAgent;
   initialText?: string;
   initialChoices?: Choices;
@@ -96,9 +104,9 @@ export function NewTask({
   const [selected, setSelected] = useState(initialProject);
   const [choices, change] = useComposerChoices(initialChoices);
   const team = useTeam(selected);
-  const paused = relayMentions(prompt, team.history).find(
-    (name) => !team.agents.some((a) => a.name === name),
-  );
+  const paused =
+    !solo &&
+    relayMentions(prompt, team.history).find((name) => !team.agents.some((a) => a.name === name));
   const [plan, setPlan] = useState(false);
   const [isolated, setIsolated] = useState(false);
   const [error, setError] = useState("");
@@ -144,10 +152,12 @@ export function NewTask({
     setPreparing(false);
   }
   const start = useStartDiscussion();
+  const board = usePostBoard();
+  const direct = useOrchestrationCommand(startComposerTurn, { reportFailure: false });
   async function assign() {
     if (
       busy.current ||
-      !team.agents.length ||
+      (!solo && !team.agents.length) ||
       paused ||
       !project ||
       !online ||
@@ -157,32 +167,63 @@ export function NewTask({
       !prompt.trim()
     )
       return;
+    if (!solo && !hasBoard() && navigator.userAgent.includes("RelayMac/")) {
+      setError(gt`SwarmChat unavailable`);
+      return;
+    }
     busy.current = true;
     setSending(true);
     setError("");
     try {
-      const peers = availablePeers(
-        threads.filter(
-          (t) => t.environmentId === project.environmentId && t.projectId === project.id,
-        ),
-        parseInt(randomUUID().slice(-2), 16) % team.agents.length,
-        team.agents,
-      );
-      const result = await start({
-        environmentId: project.environmentId,
-        room: openDiscussion(prompt, peers, team.agents),
-        checkout: {
-          projectId: project.id,
-          modelSelection: selection,
-          runtimeMode: mode,
-          branch: isolated ? (checkout?.refName ?? null) : null,
-          worktreePath: null,
-          interactionMode: plan ? "plan" : "default",
-        },
+      const location: RelayCheckout = {
+        projectId: project.id,
+        modelSelection: selection,
+        runtimeMode: mode,
+        branch: isolated ? (checkout?.refName ?? null) : null,
+        worktreePath: null,
+        interactionMode: plan ? "plan" : "default",
+      };
+      const task = {
+        checkout: location,
         request: prompt,
         attachments: images,
         newWorktreeRoot: isolated ? project.workspaceRoot : undefined,
-      });
+      };
+      const threadId = newThreadId();
+      if (!solo && hasBoard()) {
+        await board({ project, ...task });
+        setPrompt("");
+        setImages([]);
+        assigned(projectKey(project));
+        busy.current = false;
+        setSending(false);
+        return;
+      }
+      const result = solo
+        ? await direct({
+            environmentId: project.environmentId,
+            input: soloTurn({
+              ...task,
+              threadId,
+              messageId: newMessageId(),
+              createdAt: new Date().toISOString(),
+            }),
+          })
+        : await start({
+            environmentId: project.environmentId,
+            ...task,
+            room: openDiscussion(
+              prompt,
+              availablePeers(
+                threads.filter(
+                  (t) => t.environmentId === project.environmentId && t.projectId === project.id,
+                ),
+                parseInt(randomUUID().slice(-2), 16) % team.agents.length,
+                team.agents,
+              ),
+              team.agents,
+            ),
+          });
       if (result._tag === "Failure") {
         const cause = squashAtomCommandFailure(result);
         setError(
@@ -193,7 +234,8 @@ export function NewTask({
       } else {
         setPrompt("");
         setImages([]);
-        assigned(projectKey(project));
+        if (solo) solo(threadId);
+        else assigned(projectKey(project));
       }
     } catch (err) {
       setError(
@@ -247,11 +289,12 @@ export function NewTask({
               <div className={composerMainSurfaceClassName(styles["composer-box"])}>
                 <MentionInput
                   ref={input}
-                  aria-label={gt`Task instructions`}
+                  mentions={!solo}
+                  aria-label={solo ? gt`Message` : gt`Task instructions`}
                   value={prompt}
                   required
                   rows={inline ? 2 : 4}
-                  placeholder={gt`Ask the team or @mention an agent`}
+                  placeholder={solo ? gt`Ask anything` : gt`Ask the team or @mention an agent`}
                   onValue={setPrompt}
                   onPaste={(e) => {
                     if (e.clipboardData.files.length) {
@@ -363,7 +406,7 @@ export function NewTask({
                         !!prompt.trim() &&
                         !!selection &&
                         !preparing &&
-                        !!team.agents.length &&
+                        (!!solo || !!team.agents.length) &&
                         !paused
                       }
                       hideCompactToggle
@@ -403,11 +446,14 @@ export function NewTask({
                 </>
               )}
               <div className="flex-1" />
+              {!solo && hasBoard() && project && (
+                <span className="truncate text-xs text-muted-foreground">{gt`${{ count: relayMentions(prompt, team.agents).length || team.agents.length }} agents`}</span>
+              )}
               {online && tools.permissions}
             </ComposerSurface.ContextStrip>
           </ComposerSurface.Shell>
         </TeamContext>
-        {project && (!team.agents.length || paused) && (
+        {project && !solo && (!team.agents.length || paused) && (
           <p role="alert">
             <T>Enable this agent or choose an available agent in Agents.</T>
           </p>

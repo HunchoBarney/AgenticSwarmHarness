@@ -1,0 +1,68 @@
+import Foundation
+import WebKit
+
+// Serialize request/reply traffic on a background queue. The channel host
+// exits on EOF even if the window process dies without a normal termination.
+private final class BoardPipe: @unchecked Sendable {
+    private var host: Process?
+    private var input: FileHandle?
+    private var output: FileHandle?
+    enum Failure: Error { case unavailable }
+
+    func call(_ text: String) throws -> String {
+        if host?.isRunning != true {
+            guard let root = Bundle.main.resourceURL else { throw Failure.unavailable }
+            let base = root.appendingPathComponent("Runtime/SwarmChat")
+            let process = Process()
+            process.executableURL = base.appendingPathComponent("python/bin/python3")
+            process.arguments = ["-I", "-B", base.appendingPathComponent("swarm.py").path]
+            process.currentDirectoryURL = base
+            let request = Pipe()
+            let response = Pipe()
+            process.standardInput = request
+            process.standardOutput = response
+            process.standardError = FileHandle.nullDevice
+            try process.run()
+            host = process
+            input = request.fileHandleForWriting
+            output = response.fileHandleForReading
+        }
+        guard let input, let output, !text.contains("\n"), text.utf8.count < 4_194_304 else {
+            throw Failure.unavailable
+        }
+        try input.write(contentsOf: Data((text + "\n").utf8))
+        var result = Data()
+        while result.count < 32_000_000 {
+            let part = output.availableData
+            if part.isEmpty { throw Failure.unavailable }
+            result.append(part)
+            if result.last == 10 { return String(decoding: result, as: UTF8.self) }
+        }
+        host?.terminate()
+        throw Failure.unavailable
+    }
+}
+
+@MainActor
+final class SwarmChatBridge: NSObject, WKScriptMessageHandlerWithReply {
+    private let queue = DispatchQueue(label: "com.hunchobarney.relay.board")
+    private let pipe = BoardPipe()
+
+    func userContentController(_ userContentController: WKUserContentController,
+                               didReceive message: WKScriptMessage,
+                               replyHandler: @escaping @MainActor (Any?, String?) -> Void) {
+        let origin = message.frameInfo.securityOrigin
+        guard message.frameInfo.isMainFrame, origin.protocol == "http",
+              origin.host == "127.0.0.1", origin.port == 39073,
+              let text = message.body as? String else {
+            replyHandler(nil, "Unavailable")
+            return
+        }
+        queue.async { [pipe] in
+            let result = try? pipe.call(text)
+            DispatchQueue.main.async {
+                replyHandler(result, result == nil ? "SwarmChat unavailable" : nil)
+            }
+        }
+    }
+}

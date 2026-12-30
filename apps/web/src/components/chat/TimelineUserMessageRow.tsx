@@ -1,3 +1,5 @@
+import { RelayMessages } from "./relayMessages";
+import { readTask } from "@t3tools/client-runtime/relay-feed";
 import type { ProviderMentionSkill } from "@t3tools/client-runtime/providerSkills";
 import { copySnapshot as copySnapshotToClipboard } from "./copySnapshot";
 import { InlineAudioPreview } from "../files/InlineAudioPreview";
@@ -703,8 +705,8 @@ function UserTimelineRow({
     (attachment) => !isImageAttachment(attachment) && !isFileAttachment(attachment),
   );
   const userMessage = resolveUserMessagePresentation(row.message);
-  const ownerAuthor =
-    use(OwnerMessageAuthorContext) ?? gt({ context: "author of the user's own message" })`You`;
+  const contextAuthor = use(OwnerMessageAuthorContext);
+  const ownerAuthor = contextAuthor ?? gt({ context: "author of the user's own message" })`You`;
   const author = userMessage.attribution === "t3code" ? "T3 Code" : ownerAuthor;
   // Messages from other agents fold to one line so the user's own messages stay easy to find.
   const folded = userMessage.attribution === "agent";
@@ -716,7 +718,15 @@ function UserTimelineRow({
     sender?.title?.trim();
   const senderLabel =
     senderTitle || gt({ context: "sender of a message from another agent" })`Agent`;
-  const resolvedContext = resolveUserMessageContext({ ...row.message, text: userMessage.text });
+  const relay = use(RelayMessages);
+  const relayUser =
+    relay && !userMessage.guestName && !folded && userMessage.attribution !== "t3code";
+  const resolvedContext = resolveUserMessageContext({
+    ...row.message,
+    text: relayUser
+      ? (relay.get(row.message.id) ?? readTask(userMessage.text).request)
+      : userMessage.text,
+  });
   const body = splitUserMessageFileQuotes(resolvedContext.text, resolvedContext.records);
   const annotationImages = new Map(
     resolvedContext.records.flatMap((candidate) => {
@@ -1157,6 +1167,11 @@ function UserTimelineRow({
           <T>Sent by T3 Code</T>
         </p>
       ) : null}
+      {relayUser && (
+        <span aria-hidden className="me-1 text-xs text-muted-foreground">
+          {ownerAuthor}
+        </span>
+      )}
       {/* The row's heading already names the guest for screen readers. */}
       {userMessage.guestName !== undefined ? (
         <div aria-hidden>

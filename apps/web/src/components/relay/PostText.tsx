@@ -1,4 +1,5 @@
-import { use, type ReactNode } from "react";
+import { T } from "gt-react";
+import { useState, use, type ReactNode } from "react";
 import { TeamContext } from "./roster";
 import { useRelativeTimeState } from "../../hooks/useRelativeTimeState";
 import styles from "./home.module.css";
@@ -48,4 +49,34 @@ export function PostText({ text }: { text: string }) {
   }
   result.push(text.slice(end));
   return <span className={styles["post-text"]}>{result}</span>;
+}
+
+// Expanding text must never also open an agent's workspace.
+export function ExpandableText({ text }: { text: string }) {
+  const [more, setMore] = useState(false);
+  const cut =
+    text.length > 420
+      ? text
+          .slice(0, 420)
+          .replace(/\s+\S*$/, "")
+          .trimEnd()
+      : "";
+  return (
+    <>
+      <PostText text={cut && !more ? cut + "…" : text} />
+      {cut && (
+        <>
+          {" "}
+          <button
+            type="button"
+            className={styles["post-mention"]}
+            aria-expanded={more}
+            onClick={() => setMore(!more)}
+          >
+            {more ? <T>Show less</T> : <T>Show more</T>}
+          </button>
+        </>
+      )}
+    </>
+  );
 }

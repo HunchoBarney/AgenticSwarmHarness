@@ -15,7 +15,7 @@ contents="$app/Contents"
 resources="$contents/Resources"
 mkdir -p "$contents/MacOS" "$resources" "$tmp/Relay.iconset"
 xcrun swiftc -parse-as-library -swift-version 5 -O -target arm64-apple-macosx14.0 \
-  -framework AppKit -framework WebKit scripts/relay/Relay.swift -o "$contents/MacOS/Relay"
+  -framework AppKit -framework WebKit scripts/relay/Relay.swift scripts/relay/SwarmChat.swift -o "$contents/MacOS/Relay"
 cat > "$contents/Info.plist" <<PLIST
 <?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">

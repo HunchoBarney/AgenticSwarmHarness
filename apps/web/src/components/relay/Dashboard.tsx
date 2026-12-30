@@ -1,5 +1,8 @@
+import { scopeThreadRef } from "@t3tools/client-runtime/environment";
+import { readComposerDraftPrompt, useComposerDraftStore } from "../../composerDraftStore";
+import { RelayThread } from "./RelayThread";
 import { PullRequestGlyph } from "../pullRequest/pullRequestIcons";
-import { use, lazy, Suspense, useState, type ReactNode } from "react";
+import { use, lazy, Suspense, useState } from "react";
 import { T, useGT } from "gt-react";
 import {
   FileCode2,
@@ -51,11 +54,6 @@ export type Panel = {
   commit?: boolean | undefined;
 };
 
-export type SideDraft = {
-  value: string;
-  edit: (value: string | ((previous: string) => string)) => void;
-};
-
 type Props = {
   project: EnvironmentProject;
   threads: readonly EnvironmentThreadShell[];
@@ -64,7 +62,6 @@ type Props = {
   close: () => void;
   ask: (path: string) => void;
   allAgents: () => void;
-  renderThread: (thread: EnvironmentThreadShell, draft: SideDraft) => ReactNode;
 };
 
 function Stats({ added, removed }: { added: number; removed: number }) {
@@ -363,23 +360,17 @@ export function Dashboard(props: Props) {
   const revision = workingTreeStatusRevision(git) ?? null;
   const repo = git?.workingTree.rootPath ?? cwd;
 
-  // Keep unsent replies while the user inspects files or another thread in this repository.
-  const [drafts, setDrafts] = useState<Record<string, string>>({});
-  const draft: SideDraft | undefined = target && {
-    value: drafts[target.id] ?? "",
-    edit: (value) =>
-      setDrafts((current) => ({
-        ...current,
-        [target.id]: typeof value === "function" ? value(current[target.id] ?? "") : value,
-      })),
-  };
   function askAbout(path: string) {
     const reference = "`" + path + "` ";
-    if (!target || !draft) {
+    if (!target) {
       ask(reference);
       return;
     }
-    draft.edit(draft.value ? draft.value.trimEnd() + " " + reference : reference);
+    const ref = scopeThreadRef(environmentId, target.id);
+    const existing = readComposerDraftPrompt(ref)?.trimEnd();
+    useComposerDraftStore
+      .getState()
+      .setPrompt(ref, existing ? existing + " " + reference : reference);
     show({ tab: "thread", thread: target.id });
   }
   const viewProps = {
@@ -457,9 +448,12 @@ export function Dashboard(props: Props) {
         }
       >
         {panel.tab === "thread" ? (
-          <div className={styles["panel-scroll"]}>
-            {target && draft ? (
-              props.renderThread(target, draft)
+          <div className="flex min-h-0 min-w-0 flex-1 flex-col">
+            {target ? (
+              <RelayThread
+                thread={target}
+                changes={() => show({ tab: "changes", thread: target.id })}
+              />
             ) : (
               <p className="p-4 text-sm">
                 <T>Thread unavailable</T>
