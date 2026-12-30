@@ -217,6 +217,8 @@ interface StartThreadBootstrap {
 }
 
 export interface StartThreadTurnInput extends ThreadCommandInput {
+  /** A peer notification may only steer this exact run. Never wake an idle session on a race. */
+  readonly steerTarget?: RunId;
   readonly manualContinuationOfRunId?: RunId;
   readonly message: {
     readonly messageId: MessageId;
@@ -1006,8 +1008,9 @@ export const startThreadTurn = Effect.fn("EnvironmentCommands.startThreadTurn")(
     );
   }
 
-  const dispatchMode =
-    requestedMode === "queue"
+  const dispatchMode = input.steerTarget
+    ? { type: "steer_active" as const, targetRunId: input.steerTarget }
+    : requestedMode === "queue"
       ? ({ type: "queue_after_active" } as const)
       : ({ type: "start_immediately" } as const);
   return yield* dispatchMessage(
@@ -1030,7 +1033,7 @@ export const startThreadTurn = Effect.fn("EnvironmentCommands.startThreadTurn")(
         ? {}
         : { sourcePlanRef: input.sourceProposedPlan }),
       ...(input.freshContext ? { freshContext: true } : {}),
-      ...(requestedMode !== "queue" ? { deliveryIntent: requestedMode } : {}),
+      ...(requestedMode !== "queue" && !input.steerTarget ? { deliveryIntent: requestedMode } : {}),
       dispatchMode,
     },
     resend,

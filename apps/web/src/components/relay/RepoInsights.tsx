@@ -22,16 +22,25 @@ type Props = {
   root: string;
 };
 
-function TokenUsage({ project, threads, show }: Omit<Props, "root">) {
+export function TokenUsage({
+  project,
+  threads,
+  show,
+  detail,
+}: Omit<Props, "root"> & { detail?: boolean }) {
   const gt = useGT();
-  const recent = threads.slice(0, 10);
+  const [refresh, setRefresh] = useState(0);
+  const recent = threads;
   const ledger = useEnvironmentQuery(
     recent.length
       ? orchestrationEnvironment.relayTokenUsage({
           environmentId: project.environmentId,
           input: {
             threadIds: recent.map((t) => t.id),
-            revision: recent.map((t) => [activityTime(t), t.latestRun?.status].join("/")).join(","),
+            refresh,
+            revisions: recent.map((t) =>
+              [activityTime(t), t.latestRun?.runId, t.latestRun?.status].join("/"),
+            ),
           },
         })
       : null,
@@ -52,18 +61,36 @@ function TokenUsage({ project, threads, show }: Omit<Props, "root">) {
           <T>Token usage</T>
           <ArrowUpRight className="size-3" />
         </Link>
-        <span className="ms-auto text-muted-foreground">{gt`Recent threads · ${{ count }}`}</span>
+        <span className="ms-auto text-muted-foreground">{gt`Threads · ${{ count }}`}</span>
         {count > 0 && (
           <Button
             variant="ghost"
             size="icon-xs"
-            onClick={ledger.refresh}
+            onClick={() => setRefresh(Date.now())}
             aria-label={gt`Refresh token usage`}
           >
             <RefreshCw className={ledger.isPending ? "animate-spin" : ""} />
           </Button>
         )}
       </div>
+      {detail &&
+        threads.map((t, i) => {
+          const u = usage[i];
+          const run = t.latestRun;
+          const duration =
+            run?.startedAt && run.completedAt
+              ? Math.round((Date.parse(run.completedAt) - Date.parse(run.startedAt)) / 1000)
+              : null;
+          return (
+            <div className="my-1 flex justify-between gap-2" key={t.id}>
+              <span className="truncate">{t.title}</span>
+              <span className="shrink-0 tabular-nums">
+                {duration !== null ? gt`${{ duration }}s · ` : ""}
+                {u?.reported ? (u.input + u.output).toLocaleString() : gt`Unavailable`}
+              </span>
+            </div>
+          );
+        })}
       {sum("reported") ? (
         <>
           <div className="mt-1.5 flex items-baseline gap-2 tabular-nums">
@@ -98,26 +125,28 @@ function TokenUsage({ project, threads, show }: Omit<Props, "root">) {
               </div>
             ))}
           </dl>
-          <details className="mt-2">
-            <summary className="cursor-pointer text-muted-foreground hover:text-foreground">
-              <T>By thread</T>
-            </summary>
-            {recent.map((thread, i) => {
-              const u = usage[i];
-              return (
-                <button
-                  key={thread.id}
-                  className="flex w-full items-center gap-2 py-1.5 text-start hover:underline"
-                  onClick={() => show({ tab: "thread", thread: thread.id })}
-                >
-                  <span className="flex-1 truncate">{thread.title}</span>
-                  <span className="tabular-nums">
-                    {u?.reported ? (u.input + u.output).toLocaleString() : gt`Unknown`}
-                  </span>
-                </button>
-              );
-            })}
-          </details>
+          {!detail && (
+            <details className="mt-2">
+              <summary className="cursor-pointer text-muted-foreground hover:text-foreground">
+                <T>By thread</T>
+              </summary>
+              {recent.map((thread, i) => {
+                const u = usage[i];
+                return (
+                  <button
+                    key={thread.id}
+                    className="flex w-full items-center gap-2 py-1.5 text-start hover:underline"
+                    onClick={() => show({ tab: "thread", thread: thread.id })}
+                  >
+                    <span className="flex-1 truncate">{thread.title}</span>
+                    <span className="tabular-nums">
+                      {u?.reported ? (u.input + u.output).toLocaleString() : gt`Unknown`}
+                    </span>
+                  </button>
+                );
+              })}
+            </details>
+          )}
         </>
       ) : (
         <p className="mt-1.5 text-muted-foreground">

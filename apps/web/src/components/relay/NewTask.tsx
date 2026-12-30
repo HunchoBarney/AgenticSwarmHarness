@@ -12,6 +12,7 @@ import {
   type RelayCheckout,
   openDiscussion,
   relayMentions,
+  unknownAddress,
 } from "@t3tools/client-runtime/relay-feed";
 import type { EnvironmentProject } from "@t3tools/client-runtime/state/shell";
 import { squashAtomCommandFailure } from "@t3tools/client-runtime/state/runtime";
@@ -38,8 +39,10 @@ import { newThreadId, newMessageId, randomUUID } from "../../lib/utils";
 import { startComposerTurn } from "../../state/threads";
 import { useOrchestrationCommand } from "../../state/use-orchestration-command";
 import type { ThreadId } from "@t3tools/contracts/baseSchemas";
-import { hasBoard, usePostBoard } from "./Swarm";
-import { useConnectedEnvironmentIds } from "../../state/environments";
+import * as Schema from "effect/Schema";
+import { useLocalStorage } from "../../hooks/useLocalStorage";
+import { hasBoard, postComment, usePostBoard, type BoardReply } from "./Swarm";
+import { useConnectedEnvironmentIds, usePrimaryEnvironmentId } from "../../state/environments";
 import { useQuietThreadShells } from "../../state/entities";
 import { MentionInput } from "./MentionInput";
 import { useStartDiscussion } from "./DiscussionHost";
@@ -76,6 +79,7 @@ async function prepareAttachments(
 export function NewTask({
   projects,
   initialProject,
+  reply,
   solo,
   initialAgent,
   initialText = "",
@@ -86,6 +90,7 @@ export function NewTask({
 }: {
   projects: readonly EnvironmentProject[];
   initialProject: string;
+  reply?: BoardReply;
   solo?: (id: ThreadId) => void;
   initialAgent?: RelayAgent;
   initialText?: string;
@@ -96,23 +101,47 @@ export function NewTask({
 }) {
   const gt = useGT();
   const input = useRef<HTMLTextAreaElement>(null);
-  const [prompt, setPrompt] = useState(initialAgent ? "@" + initialAgent.name + " " : initialText);
+  const [selected, setSelected] = useState(initialProject);
+  const defaultPrompt = initialAgent ? "@" + initialAgent.name + " " : initialText;
+  const [stored, saveDraft] = useLocalStorage(
+    "relay.draft.v2." +
+      selected +
+      "." +
+      (solo ? "solo" : (reply?.root ?? (inline ? "home" : "composer"))),
+    defaultPrompt,
+    Schema.String,
+  );
+  const [temporary, setTemporary] = useState(defaultPrompt);
+  const prompt = inline && !reply?.target ? stored : temporary;
+  const setPrompt = inline && !reply?.target ? saveDraft : setTemporary;
+  const [comment, setComment] = useState(!!reply && !reply.peers.length && !reply.target);
   const threads = useQuietThreadShells();
   const fileInput = useRef<HTMLInputElement>(null);
   const [images, setImages] = useState<UploadChatImageAttachment[]>([]);
   const [preparing, setPreparing] = useState(false);
-  const [selected, setSelected] = useState(initialProject);
   const [choices, change] = useComposerChoices(initialChoices);
   const team = useTeam(selected);
   const paused =
     !solo &&
+    !comment &&
     relayMentions(prompt, team.history).find((name) => !team.agents.some((a) => a.name === name));
+  const unknown = !solo && !comment && unknownAddress(prompt, team.roster);
+  const addressed = relayMentions(prompt, team.agents);
+  const count = addressed.length || team.agents.length;
+  const separate =
+    !solo &&
+    hasBoard() &&
+    !comment &&
+    (count > 1 ||
+      (!!reply?.peers.length &&
+        !reply.peers.some((peer) => peer.name === (addressed[0] ?? team.agents[0]?.name))));
   const [plan, setPlan] = useState(false);
   const [isolated, setIsolated] = useState(false);
   const [error, setError] = useState("");
   const [sending, setSending] = useState(false);
   const busy = useRef(false);
   const connected = useConnectedEnvironmentIds();
+  const primary = usePrimaryEnvironmentId();
   const project =
     projects.find((p) => projectKey(p) === selected) ??
     (!selected ? projects.find((p) => connected.includes(p.environmentId)) : undefined);
@@ -155,10 +184,31 @@ export function NewTask({
   const board = usePostBoard();
   const direct = useOrchestrationCommand(startComposerTurn, { reportFailure: false });
   async function assign() {
+    if (!solo && hasBoard() && project && primary !== project.environmentId) {
+      setError(gt`Home requires a local project. Use Messages for a remote conversation.`);
+      return;
+    }
+    if (comment && !solo && hasBoard()) {
+      if (busy.current || !project || !prompt.trim()) return;
+      busy.current = true;
+      setSending(true);
+      try {
+        await postComment(projectKey(project), prompt, reply);
+        setPrompt("");
+        setComment(false);
+        assigned(projectKey(project));
+      } catch {
+        setError(gt`Could not send. Your draft is still here.`);
+      }
+      setSending(false);
+      busy.current = false;
+      return;
+    }
     if (
       busy.current ||
       (!solo && !team.agents.length) ||
       paused ||
+      unknown ||
       !project ||
       !online ||
       !provider ||
@@ -175,11 +225,17 @@ export function NewTask({
     setSending(true);
     setError("");
     try {
+      if (separate && !checkout?.isRepo) {
+        busy.current = false;
+        setSending(false);
+        setError(gt`Parallel coding needs a Git repository. Mention one agent to use this folder.`);
+        return;
+      }
       const location: RelayCheckout = {
         projectId: project.id,
         modelSelection: selection,
         runtimeMode: mode,
-        branch: isolated ? (checkout?.refName ?? null) : null,
+        branch: isolated || separate ? (checkout?.refName ?? null) : null,
         worktreePath: null,
         interactionMode: plan ? "plan" : "default",
       };
@@ -187,11 +243,23 @@ export function NewTask({
         checkout: location,
         request: prompt,
         attachments: images,
-        newWorktreeRoot: isolated ? project.workspaceRoot : undefined,
+        newWorktreeRoot: isolated || separate ? project.workspaceRoot : undefined,
       };
       const threadId = newThreadId();
       if (!solo && hasBoard()) {
-        await board({ project, ...task });
+        await board({
+          project,
+          ...task,
+          reply: reply
+            ? {
+                ...reply,
+                keepSettings:
+                  !plan &&
+                  choices.model === initialChoices?.model &&
+                  choices.mode === initialChoices?.mode,
+              }
+            : undefined,
+        });
         setPrompt("");
         setImages([]);
         assigned(projectKey(project));
@@ -255,7 +323,7 @@ export function NewTask({
         void assign();
       }}
     >
-      <fieldset disabled={sending}>
+      <div className="min-w-0" inert={sending} aria-busy={sending}>
         {!inline && (
           <div className={styles["dialog-project"]}>
             <T>Repository</T>
@@ -290,14 +358,22 @@ export function NewTask({
                 <MentionInput
                   ref={input}
                   mentions={!solo}
-                  aria-label={solo ? gt`Message` : gt`Task instructions`}
+                  aria-label={
+                    solo ? gt`Message` : reply ? gt`Reply on Home` : gt`Task instructions`
+                  }
                   value={prompt}
                   required
                   rows={inline ? 2 : 4}
-                  placeholder={solo ? gt`Ask anything` : gt`Ask the team or @mention an agent`}
+                  placeholder={
+                    comment
+                      ? gt`Post a comment without starting work`
+                      : solo
+                        ? gt`Ask anything`
+                        : gt`Ask the team or @mention an agent`
+                  }
                   onValue={setPrompt}
                   onPaste={(e) => {
-                    if (e.clipboardData.files.length) {
+                    if (!comment && e.clipboardData.files.length) {
                       e.preventDefault();
                       void attach(Array.from(e.clipboardData.files));
                     }
@@ -326,69 +402,89 @@ export function NewTask({
                   </div>
                 )}
                 <footer>
-                  <input
-                    hidden
-                    type="file"
-                    ref={fileInput}
-                    accept="image/png,image/jpeg,image/gif,image/webp,image/heic"
-                    multiple
-                    onChange={(e) => {
-                      void attach(Array.from(e.target.files ?? []));
-                      e.target.value = "";
-                    }}
-                  />
-                  <ComposerControl
-                    disabled={preparing}
-                    aria-label={gt`Attach images`}
-                    onClick={() => fileInput.current?.click()}
-                  >
-                    <Paperclip />
-                  </ComposerControl>
-                  <Menu
-                    onOpenChange={(open) => {
-                      if (open) tools.workspace.refresh();
-                    }}
-                  >
-                    <MenuTrigger render={<ComposerControl aria-label={gt`Skills and tools`} />}>
-                      <Wrench />
-                    </MenuTrigger>
-                    <MenuPopup align="start" className="max-h-72 overflow-auto">
-                      {tools.skills.map((skill) => (
-                        <MenuItem
-                          key={skill.path + skill.name}
-                          onClick={() => {
-                            setPrompt(
-                              (value) =>
-                                value +
-                                (value && !value.endsWith(" ") ? " " : "") +
-                                (skill.userInvocationOnly ? "/" : "$") +
-                                skill.name +
-                                " ",
-                            );
-                            requestAnimationFrame(() => input.current?.focus());
-                          }}
-                        >
+                  {!solo && hasBoard() && (
+                    <ComposerControl
+                      aria-pressed={comment}
+                      disabled={!!images.length}
+                      onClick={() => {
+                        setComment(!comment);
+                        setError("");
+                      }}
+                    >
+                      {comment ? <T>Comment</T> : <T>Task</T>}
+                    </ComposerControl>
+                  )}
+                  {!comment && (
+                    <>
+                      <input
+                        hidden
+                        type="file"
+                        ref={fileInput}
+                        accept="image/png,image/jpeg,image/gif,image/webp,image/heic"
+                        multiple
+                        onChange={(e) => {
+                          void attach(Array.from(e.target.files ?? []));
+                          e.target.value = "";
+                        }}
+                      />
+                      <ComposerControl
+                        disabled={preparing}
+                        aria-label={gt`Attach images`}
+                        onClick={() => fileInput.current?.click()}
+                      >
+                        <Paperclip />
+                      </ComposerControl>
+                      <Menu
+                        onOpenChange={(open) => {
+                          if (open) tools.workspace.refresh();
+                        }}
+                      >
+                        <MenuTrigger render={<ComposerControl aria-label={gt`Skills and tools`} />}>
                           <Wrench />
-                          {(skill.userInvocationOnly ? "/" : "$") + skill.name}
-                        </MenuItem>
-                      ))}
-                      {tools.skills.length > 0 && <MenuSeparator />}
-                      <MenuItem render={<Link to="/settings/tools" onClick={close} />}>
-                        <Blocks />
-                        <T>Manage tools</T>
-                      </MenuItem>
-                      <MenuItem onClick={tools.setup}>
-                        <T>Manage providers</T>
-                      </MenuItem>
-                    </MenuPopup>
-                  </Menu>
-                  <ComposerControl aria-pressed={plan} onClick={() => setPlan(!plan)}>
-                    <ListChecks />
-                    <T>Plan</T>
-                  </ComposerControl>
+                        </MenuTrigger>
+                        <MenuPopup align="start" className="max-h-72 overflow-auto">
+                          {tools.skills.map((skill) => (
+                            <MenuItem
+                              key={skill.path + skill.name}
+                              onClick={() => {
+                                setPrompt(
+                                  (value) =>
+                                    value +
+                                    (value && !value.endsWith(" ") ? " " : "") +
+                                    (skill.userInvocationOnly ? "/" : "$") +
+                                    skill.name +
+                                    " ",
+                                );
+                                requestAnimationFrame(() => input.current?.focus());
+                              }}
+                            >
+                              <Wrench />
+                              {(skill.userInvocationOnly ? "/" : "$") + skill.name}
+                            </MenuItem>
+                          ))}
+                          {tools.skills.length > 0 && <MenuSeparator />}
+                          <MenuItem render={<Link to="/settings/tools" onClick={close} />}>
+                            <Blocks />
+                            <T>Manage tools</T>
+                          </MenuItem>
+                          <MenuItem onClick={tools.setup}>
+                            <T>Manage providers</T>
+                          </MenuItem>
+                        </MenuPopup>
+                      </Menu>
+                      <ComposerControl aria-pressed={plan} onClick={() => setPlan(!plan)}>
+                        <ListChecks />
+                        <T>Plan</T>
+                      </ComposerControl>
+                    </>
+                  )}
                   <div className="flex-1" />
-                  {online && tools.picker}
-                  {project ? (
+                  {!comment && online && tools.picker}
+                  {comment ? (
+                    <Button type="submit" disabled={!prompt.trim()} size="sm">
+                      <T>Post</T>
+                    </Button>
+                  ) : project ? (
                     <ComposerPrimaryActions
                       compact={false}
                       canOperateThread={!!online}
@@ -407,7 +503,8 @@ export function NewTask({
                         !!selection &&
                         !preparing &&
                         (!!solo || !!team.agents.length) &&
-                        !paused
+                        !paused &&
+                        !unknown
                       }
                       hideCompactToggle
                       onPreviousPendingQuestion={() => {}}
@@ -428,44 +525,61 @@ export function NewTask({
                 </footer>
               </div>
             </ComposerSurface.Host>
-            <ComposerSurface.ContextStrip className={styles["task-options"]}>
-              {project && !project.isScratch && (
-                <>
-                  <BranchToolbarEnvModeSelector
-                    envLocked={false}
-                    effectiveEnvMode={isolated ? "worktree" : "local"}
-                    activeWorktreePath={null}
-                    onEnvModeChange={(env) => setIsolated(env === "worktree")}
-                  />
-                  {checkout?.refName && (
-                    <span className="flex min-w-0 items-center gap-1.5">
-                      <GitBranch size={13} className="shrink-0" />
-                      <span className="truncate">{checkout.refName}</span>
-                    </span>
-                  )}
-                </>
-              )}
-              <div className="flex-1" />
-              {!solo && hasBoard() && project && (
-                <span className="truncate text-xs text-muted-foreground">{gt`${{ count: relayMentions(prompt, team.agents).length || team.agents.length }} agents`}</span>
-              )}
-              {online && tools.permissions}
-            </ComposerSurface.ContextStrip>
+            {!comment && (
+              <ComposerSurface.ContextStrip className={styles["task-options"]}>
+                {project && !project.isScratch && (
+                  <>
+                    {separate || !!reply?.peers.length ? (
+                      <span className="truncate text-xs text-muted-foreground">
+                        {count === 1 ? gt`Agent checkout` : gt`Separate worktrees`}
+                      </span>
+                    ) : (
+                      <BranchToolbarEnvModeSelector
+                        envLocked={false}
+                        effectiveEnvMode={isolated ? "worktree" : "local"}
+                        activeWorktreePath={null}
+                        onEnvModeChange={(env) => setIsolated(env === "worktree")}
+                      />
+                    )}
+                    {checkout?.refName && (
+                      <span className="flex min-w-0 items-center gap-1.5">
+                        <GitBranch size={13} className="shrink-0" />
+                        <span className="truncate">{checkout.refName}</span>
+                      </span>
+                    )}
+                  </>
+                )}
+                <div className="flex-1" />
+                {!solo && hasBoard() && project && (
+                  <span className="truncate text-xs text-muted-foreground">
+                    {unknown
+                      ? ""
+                      : addressed.length
+                        ? addressed.join(", ")
+                        : gt`${{ count }} agents`}
+                  </span>
+                )}
+                {online && tools.permissions}
+              </ComposerSurface.ContextStrip>
+            )}
           </ComposerSurface.Shell>
         </TeamContext>
-        {project && !solo && (!team.agents.length || paused) && (
+        {unknown && (
+          <p role="alert">{gt`Unknown agent @${{ name: unknown }}. Check the mention before sending.`}</p>
+        )}
+        {project && !comment && !solo && (!team.agents.length || paused) && (
           <p role="alert">
             <T>Enable this agent or choose an available agent in Agents.</T>
           </p>
         )}
-        {online && (!provider || provider.instanceId === "devReplay") && (
+        {!comment && online && (!provider || provider.instanceId === "devReplay") && (
           <p>
             <Link to="/settings/providers" onClick={close}>
               {provider ? gt`Replay is for testing only.` : gt`Set up a provider`}
             </Link>
           </p>
         )}
-        {online && provider && !modeAllowed && (
+        {!comment && online && provider && !modeAllowed && (
           <p role="alert">
             <T>Choose an available permission mode.</T>
           </p>
@@ -480,7 +594,7 @@ export function NewTask({
             {error}
           </p>
         )}
-      </fieldset>
+      </div>
     </form>
   );
   if (inline) return form;

@@ -75,6 +75,13 @@ check 2 --previous
 offer 6
 check 6
 check 5 --previous
+# A launcher that is still running after a download may check a second time.
+# A staged upgrade must keep the rollback target and avoid a second download.
+requests=$(wc -l < "$FIXTURES/requests")
+/bin/bash "$temp/My Relay/update.sh" "$store/updates" 5
+[[ $(wc -l < "$FIXTURES/requests") == "$requests" ]]
+check 6 --offline
+check 5 --previous
 [[ ! -d "$store/updates/2" ]]
 printf 'invalid manifest\n' > "$FIXTURES/feed"
 check 6

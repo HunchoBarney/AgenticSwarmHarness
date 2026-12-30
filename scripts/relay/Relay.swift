@@ -16,6 +16,8 @@ final class Relay: NSObject, NSApplicationDelegate, NSWindowDelegate, WKNavigati
 
     private let smoke = CommandLine.arguments.contains("--relay-smoke")
     private let server = Process()
+    private var updater: Process?
+    private let updateItem = NSMenuItem()
     private var window: NSWindow!
     private var page: WKWebView!
     private var titleTheme: NSKeyValueObservation?
@@ -105,6 +107,10 @@ final class Relay: NSObject, NSApplicationDelegate, NSWindowDelegate, WKNavigati
         }
         let app = menu("Relay")
         app.addItem(withTitle: "About Relay", action: #selector(NSApplication.orderFrontStandardAboutPanel(_:)), keyEquivalent: "")
+        updateItem.title = "Check for Updates…"
+        updateItem.action = #selector(checkUpdates)
+        updateItem.target = self
+        app.addItem(updateItem)
         app.addItem(.separator())
         app.addItem(withTitle: "Hide Relay", action: #selector(NSApplication.hide(_:)), keyEquivalent: "h")
         app.addItem(withTitle: "Quit Relay", action: #selector(NSApplication.terminate(_:)), keyEquivalent: "q")
@@ -125,6 +131,35 @@ final class Relay: NSObject, NSApplicationDelegate, NSWindowDelegate, WKNavigati
         NSApp.mainMenu = bar
     }
 
+    @objc private func checkUpdates() {
+        guard !smoke, updater?.isRunning != true,
+              let root = Bundle.main.resourceURL,
+              let build = Bundle.main.object(forInfoDictionaryKey: "CFBundleVersion") as? String else { return }
+        let store = FileManager.default.homeDirectoryForCurrentUser
+            .appendingPathComponent("Library/Application Support/Relay/updates")
+        let task = Process()
+        task.executableURL = URL(fileURLWithPath: "/bin/bash")
+        task.arguments = [root.appendingPathComponent("update.sh").path, store.path, build]
+        task.standardOutput = FileHandle.nullDevice
+        task.standardError = FileHandle.nullDevice
+        task.terminationHandler = { [weak self] process in
+            DispatchQueue.main.async {
+                guard let self else { return }
+                let version = (try? String(contentsOf: store.appendingPathComponent("current"), encoding: .utf8))?
+                    .trimmingCharacters(in: .whitespacesAndNewlines)
+                if let version, (Int(version) ?? 0) > (Int(build) ?? 0) {
+                    self.updateItem.title = "Build \(version) ready · Quit and reopen Relay"
+                } else {
+                    self.updateItem.title = process.terminationStatus == 0
+                        ? "Up to date · Check again" : "Update unavailable · Try again"
+                }
+            }
+        }
+        updateItem.title = "Checking for updates…"
+        updater = task
+        do { try task.run() } catch { updateItem.title = "Update unavailable · Try again" }
+    }
+
     @objc private func back() {
         if let item = page.backForwardList.backItem, item.url.path != "/pair" { page.goBack() }
     }
@@ -139,7 +174,7 @@ final class Relay: NSObject, NSApplicationDelegate, NSWindowDelegate, WKNavigati
         let pipe = Pipe()
         server.executableURL = URL(fileURLWithPath: "/bin/bash")
         server.arguments = [root.appendingPathComponent("Open Relay.command").path]
-            + (offline ? ["--installed"] : []) + [project]
+            + [offline ? "--installed" : "--offline", project]
         server.currentDirectoryURL = URL(fileURLWithPath: project, isDirectory: true)
         var env = ProcessInfo.processInfo.environment
         env["RELAY_NATIVE_BUILD"] = build
@@ -239,7 +274,7 @@ final class Relay: NSObject, NSApplicationDelegate, NSWindowDelegate, WKNavigati
         status.isHidden = true
         page.isHidden = false
         window.makeFirstResponder(page)
-        if smoke { checkRender() }
+        if smoke { checkRender() } else if updater == nil { checkUpdates() }
     }
 
     func webView(_ webView: WKWebView, didFailProvisionalNavigation navigation: WKNavigation!, withError error: Error) {

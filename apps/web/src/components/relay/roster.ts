@@ -1,6 +1,12 @@
 import { createContext } from "react";
 import * as Schema from "effect/Schema";
-import { assistant, relayPeers, type RelayAgent } from "@t3tools/client-runtime/relay-feed";
+import type { EnvironmentThreadShell } from "@t3tools/client-runtime/state/shell";
+import {
+  assignedAgent,
+  assistant,
+  relayPeers,
+  type RelayAgent,
+} from "@t3tools/client-runtime/relay-feed";
 import { readLocalStorageValue, useLocalStorage } from "../../hooks/useLocalStorage";
 
 export const ownerName = "Karan";
@@ -14,6 +20,7 @@ const Preferences = Schema.Struct({
   profiles: Schema.Array(Profile),
   notes: Schema.String,
   shareNotes: Schema.Boolean,
+  recall: Schema.optional(Schema.Boolean),
 });
 const defaults: typeof Preferences.Type = { profiles: [], notes: "", shareNotes: false };
 const preferencesKey = (repo: string) => "relay.project.v1." + repo;
@@ -35,10 +42,12 @@ function resolveTeam(data: typeof Preferences.Type) {
     color: relayPeers[i % relayPeers.length]!.color,
   }));
   return {
+    member: (thread: EnvironmentThreadShell) => assignedAgent(thread.title, [...roster, assistant]),
     roster,
     // Keep paused profiles and old Assistant threads identifiable in history.
     history: [...roster, assistant] as readonly RelayAgent[],
     agents: roster.filter((p) => !p.paused),
+    recall: data.recall ?? false,
     memory: data.shareNotes ? data.notes.trim() : "",
   };
 }
@@ -57,6 +66,9 @@ export function useTeam(repo: string) {
         ...old,
         profiles: [...old.profiles.filter((p) => p.name !== profile.name), profile],
       }));
+    },
+    enableRecall(enabled: boolean) {
+      save((old) => ({ ...old, recall: enabled }));
     },
     saveNotes(notes: string, shareNotes: boolean) {
       save((old) => ({ ...old, notes, shareNotes }));

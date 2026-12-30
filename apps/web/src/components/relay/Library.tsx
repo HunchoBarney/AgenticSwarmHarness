@@ -248,7 +248,7 @@ function Skills({ project, compose }: Pick<Props, "project" | "compose">) {
 
 export function Library({ project, apps, compose, count }: Props) {
   const gt = useGT();
-  const { data, saveNotes } = useTeam(projectKey(project));
+  const { data, saveNotes, enableRecall } = useTeam(projectKey(project));
   return (
     <div className="text-sm">
       <section className="border-b border-border px-5 py-4">
@@ -274,6 +274,12 @@ export function Library({ project, apps, compose, count }: Props) {
             checked={data.shareNotes}
             onCheckedChange={(checked) => saveNotes(data.notes, checked)}
           />
+        </label>
+        <label className="mt-2 flex cursor-pointer items-center gap-3 text-xs text-muted-foreground">
+          <span className="flex-1">
+            <T>Include relevant excerpts from saved Home conversations in new tasks</T>
+          </span>
+          <Switch checked={data.recall ?? false} onCheckedChange={enableRecall} />
         </label>
       </section>
       <Connections project={project} apps={apps} />

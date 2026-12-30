@@ -133,9 +133,6 @@
   justify-content: space-between;
   gap: 0.5rem;
 }
-.relay-composer fieldset {
-  min-width: 0;
-}
 .relay-search:focus-within {
   border-color: color-mix(in srgb, var(--ring) 55%, var(--border));
 }

@@ -233,6 +233,7 @@ describe("Relay discussion transport", () => {
       newWorktreeRoot: "/repo",
     });
     expect(first.bootstrap?.prepareWorktree).toMatchObject({
+      branch: expect.stringMatching(/^relay\//),
       baseBranch: "release",
       projectCwd: "/repo",
     });
@@ -348,4 +349,37 @@ it("wakes agents with a SwarmChat reference and requires a fresh read of the pub
   expect(prompt).not.toContain("This is a private test sentence");
   expect(prompt).not.toContain("stale copy");
   expect(readTask(prompt).request).toBe("SwarmChat #home · abcd:3");
+});
+
+it("never broadcasts an unresolved address, and accepts slash-separated people", () => {
+  expect(boardRecipients("@Myaa check this", relayPeers)).toEqual([]);
+  expect(boardRecipients("@Maya @Rown", relayPeers)).toEqual([]);
+  expect(boardRecipients("@Maya/@Rowan", relayPeers)).toEqual(["Maya", "Rowan"]);
+  expect(boardRecipients("use @scope/package and x@y.com", relayPeers)).toHaveLength(8);
+});
+
+it("passes explicit skill requests through the Home envelope", () => {
+  const input = taskPrompt(
+    { speaker: "Maya", open: true, remaining: 0, queue: [] },
+    "$ui-audit check navigation",
+    undefined,
+    undefined,
+    { root: "abcd:1", id: "abcd:1", command: "swarmchat", invited: ["Maya"] },
+  );
+  expect(input).toContain("$ui-audit");
+});
+
+it("counts reported child usage even if the main agent has no figures", () => {
+  expect(
+    usageForTurns([
+      {
+        turnTokenUsage: {
+          usageStatus: "unavailable",
+          usageScope: "main_agent",
+          hasSubagents: true,
+          otherUsage: { inputTokens: 501, outputTokens: 15 },
+        },
+      },
+    ]),
+  ).toMatchObject({ input: 501, output: 15, missing: 1 });
 });

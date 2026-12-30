@@ -65,7 +65,7 @@ import { Post } from "./Post";
 import type { ThreadId } from "@t3tools/contracts/baseSchemas";
 import { RelayMessages } from "../chat/relayMessages";
 import { RelayThread } from "./RelayThread";
-import { useBoard } from "./Swarm";
+import { hasBoard, useBoard } from "./Swarm";
 import { BoardFeed, StopSwarm } from "./BoardFeed";
 import { ownerName, TeamContext, useTeam } from "./roster";
 import { PanelResize } from "./PanelResize";
@@ -110,12 +110,43 @@ export function RelayHome() {
 
   const [width, saveWidth] = useLocalStorage("relay.panelWidth.v1", null, widthSchema);
   const links = useDiscussionLinks(repo);
-  const agentOf = (t: EnvironmentThreadShell) => assignedAgent(t.title, team.history);
+  const [view, setView] = useState<View>("Home");
+  const [agentName, setAgentName] = useState("");
+  const [query, setQuery] = useState("");
+  const [limit, setLimit] = useState(20);
+  const [saved, setSaved] = useLocalStorage("relay.bookmarks.v1", [], bookmarkSchema);
+
   const [chat, setChat] = useState<{ repo: string; id: ThreadId | null } | null>(null);
-  const board = useBoard(repo);
+  const bookmarkPrefix = "board:" + repo + "#";
+  const topics = saved
+    .filter((k) => k.startsWith(bookmarkPrefix))
+    .map((k) => k.slice(bookmarkPrefix.length));
+  const board = useBoard(
+    repo,
+    query.trim(),
+    limit,
+    view === "Bookmarks" ? topics.join(",") : "",
+    view === "needs-you",
+  );
+  const identities = new Map(
+    board.data.tasks.flatMap((task) => task.workers.map((w) => [w.threadId, w.name] as const)),
+  );
+  const agentOf = (t: EnvironmentThreadShell) => {
+    const name = identities.get(t.id);
+    if (name) return team.history.find((a) => a.name === name);
+    if (!hasBoard() || links[t.id] || t.group?.id.startsWith("relay-"))
+      return assignedAgent(t.title, team.history);
+    return undefined;
+  };
+  const [seen, markSeen] = useLocalStorage("relay.mentions." + repo, [], bookmarkSchema);
+  const alerts = board.data.mentions.filter((id) => !seen.includes(id));
+  const questions = new Set(
+    board.data.messages.filter((m) => board.data.mentions.includes(m.id)).map((m) => m.root),
+  );
   const messages = new Map<string, string>();
   const byId = new Map(board.data.messages.map((m) => [m.id, m.text]));
   for (const task of board.data.tasks) {
+    if (task.key.startsWith("peer-")) continue;
     const original = byId.get(task.id);
     if (original) for (const worker of task.workers) messages.set(worker.messageId, original);
   }
@@ -134,11 +165,6 @@ export function RelayHome() {
   function conversationId(t: EnvironmentThreadShell) {
     return links[t.id] ?? (t.group?.id.startsWith("relay-") ? t.group.id : undefined);
   }
-  const [view, setView] = useState<View>("Home");
-  const [agentName, setAgentName] = useState("");
-  const [query, setQuery] = useState("");
-  const [limit, setLimit] = useState(20);
-  const [saved, setSaved] = useLocalStorage("relay.bookmarks.v1", [], bookmarkSchema);
   const [composer, setComposer] = useState<
     RelayAgent | string | { text: string; choices: Choices } | null
   >(null);
@@ -164,11 +190,12 @@ export function RelayHome() {
     .sort((a, b) => Date.parse(activityTime(b)) - Date.parse(activityTime(a)));
   const chatting = view === "Messages" && chat?.repo === repo && !!current;
   const selectedChat = chatting && threads.find((t) => t.id === chat?.id);
-  const needs = threads.filter((t) => feedStatus(t) === "needs-you").length;
+  const needs = alerts.length + threads.filter((t) => feedStatus(t) === "needs-you").length;
   const search = query.trim().toLowerCase();
   const entries = threads.filter((t) => {
     const agent = agentOf(t);
-    if (view === "Home" && (board.loading || boardThreads.has(t.id))) return false;
+    if ((view === "Home" || view === "Agents") && (board.loading || boardThreads.has(t.id)))
+      return false;
     if (view === "Messages" && agent) return false;
     if ((view === "Home" || view === "Agents") && !agent) return false;
     if (view === "Bookmarks" && !saved.includes(keyOf(t))) return false;
@@ -198,6 +225,7 @@ export function RelayHome() {
       getComputedStyle(scroller.current).visibility === "hidden"
     )
       closePanel();
+    if (next === "needs-you") markSeen(board.data.mentions);
     setView(next);
     setAgentName(name);
     setSearching(false);
@@ -251,7 +279,7 @@ export function RelayHome() {
   const home = view === "Home";
   const timeline = home ? feedConversations(entries, links) : entries.map((t) => [t]);
   return (
-    <TeamContext value={team}>
+    <TeamContext value={{ ...team, member: agentOf }}>
       <RelayMessages value={messages}>
         {sidebar(
           <>
@@ -517,37 +545,48 @@ export function RelayHome() {
                         </button>
                       </div>
                     )}
-                    {home && current && (
-                      <BoardFeed
-                        key={repo}
-                        saved={saved}
-                        toggle={(key) =>
-                          setSaved((prev) =>
-                            prev.includes(key) ? prev.filter((id) => id !== key) : [...prev, key],
-                          )
-                        }
-                        changes={(id) => reveal({ tab: "changes", thread: id })}
-                        project={current}
-                        data={board.data}
-                        error={board.error}
-                        threads={threads}
-                        query={search}
-                        filter={agentName}
-                        open={(id) => reveal({ tab: "thread", thread: id })}
-                      />
-                    )}
                     {view === "Bookmarks" && current && (
                       <Library
-                        key={repo}
+                        key={"bookmarks:" + repo}
                         project={current}
-                        count={entries.length}
+                        count={entries.length + topics.length}
                         compose={setComposer}
                         apps={() => showApps(true)}
                       />
                     )}
+                    {(home ||
+                      view === "Bookmarks" ||
+                      view === "needs-you" ||
+                      (view === "Agents" && !!agentName)) &&
+                      current && (
+                        <BoardFeed
+                          roots={
+                            view === "Bookmarks"
+                              ? new Set(topics)
+                              : view === "needs-you"
+                                ? questions
+                                : null
+                          }
+                          key={"board:" + repo}
+                          saved={saved}
+                          toggle={(key) =>
+                            setSaved((prev) =>
+                              prev.includes(key) ? prev.filter((id) => id !== key) : [...prev, key],
+                            )
+                          }
+                          changes={(id) => reveal({ tab: "changes", thread: id })}
+                          project={current}
+                          data={board.data}
+                          error={board.error}
+                          threads={threads}
+                          query={search}
+                          filter={agentName}
+                          open={(id) => reveal({ tab: "thread", thread: id })}
+                        />
+                      )}
                     {view === "Agents" && current && (
                       <AgentDirectory
-                        key={repo}
+                        key={"agents:" + repo}
                         repo={repo}
                         threads={threads}
                         profileName={agentName}
@@ -555,7 +594,10 @@ export function RelayHome() {
                         view={(name) => show("Agents", name)}
                       />
                     )}
-                    {(home && board.data.messages.length > 0 && !entries.length) ||
+                    {(((home && board.data.messages.length > 0) ||
+                      (view === "needs-you" && questions.size > 0) ||
+                      (view === "Agents" && !!agentName)) &&
+                      !entries.length) ||
                     (view === "Agents" && !agentName && current) ||
                     (view === "Bookmarks" && current && !entries.length) ? null : !loaded &&
                       !entries.length ? (
@@ -615,11 +657,16 @@ export function RelayHome() {
                         );
                       })
                     )}
-                    {(view !== "Agents" || agentName) && timeline.length > limit && (
-                      <button className={styles["load-more"]} onClick={() => setLimit(limit + 20)}>
-                        <T>Show more</T>
-                      </button>
-                    )}
+                    {(view !== "Agents" || agentName) &&
+                      (timeline.length > limit ||
+                        (board.data.more && view !== "Messages" && view !== "Bookmarks")) && (
+                        <button
+                          className={styles["load-more"]}
+                          onClick={() => setLimit(limit + 20)}
+                        >
+                          <T>Show more</T>
+                        </button>
+                      )}
                   </div>
                 </div>
               </section>

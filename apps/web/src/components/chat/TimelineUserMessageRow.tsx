@@ -706,7 +706,11 @@ function UserTimelineRow({
   );
   const userMessage = resolveUserMessagePresentation(row.message);
   const contextAuthor = use(OwnerMessageAuthorContext);
-  const ownerAuthor = contextAuthor ?? gt({ context: "author of the user's own message" })`You`;
+  const peerNotice =
+    contextAuthor && userMessage.text.startsWith("[SwarmChat #home · peer updates,");
+  const ownerAuthor = peerNotice
+    ? "SwarmChat"
+    : (contextAuthor ?? gt({ context: "author of the user's own message" })`You`);
   const author = userMessage.attribution === "t3code" ? "T3 Code" : ownerAuthor;
   // Messages from other agents fold to one line so the user's own messages stay easy to find.
   const folded = userMessage.attribution === "agent";
@@ -723,9 +727,11 @@ function UserTimelineRow({
     relay && !userMessage.guestName && !folded && userMessage.attribution !== "t3code";
   const resolvedContext = resolveUserMessageContext({
     ...row.message,
-    text: relayUser
-      ? (relay.get(row.message.id) ?? readTask(userMessage.text).request)
-      : userMessage.text,
+    text: peerNotice
+      ? userMessage.text.split("\n").slice(1, -1).join("\n")
+      : relayUser
+        ? (relay.get(row.message.id) ?? readTask(userMessage.text).request)
+        : userMessage.text,
   });
   const body = splitUserMessageFileQuotes(resolvedContext.text, resolvedContext.records);
   const annotationImages = new Map(

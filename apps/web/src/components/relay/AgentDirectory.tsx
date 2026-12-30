@@ -1,12 +1,7 @@
-import { useState } from "react";
+import { use, useState } from "react";
 import { T, useGT } from "gt-react";
 import { ChevronRight, Pencil, Plus, AtSign } from "lucide-react";
-import {
-  activityTime,
-  assignedAgent,
-  feedStatus,
-  type RelayAgent,
-} from "@t3tools/client-runtime/relay-feed";
+import { activityTime, feedStatus, type RelayAgent } from "@t3tools/client-runtime/relay-feed";
 import type { EnvironmentThreadShell } from "@t3tools/client-runtime/state/shell";
 import { Button } from "../ui/button";
 import { Input } from "../ui/input";
@@ -23,7 +18,7 @@ import {
 } from "../ui/dialog";
 import { Avatar, useRelayLabels } from "./Identity";
 import { PostTime } from "./PostText";
-import { useTeam, type Profile } from "./roster";
+import { TeamContext, useTeam, type Profile } from "./roster";
 import styles from "./home.module.css";
 
 function ProfileEditor({
@@ -137,6 +132,7 @@ export function AgentDirectory({
   const gt = useGT();
   const labels = useRelayLabels();
   const team = useTeam(repo);
+  const { member } = use(TeamContext);
   const [edit, setEdit] = useState<Profile | null | undefined>();
   const agents = profileName ? team.roster.filter((a) => a.name === profileName) : team.roster;
   return (
@@ -151,9 +147,7 @@ export function AgentDirectory({
         </div>
       )}
       {agents.map((agent) => {
-        const tasks = threads.filter(
-          (t) => assignedAgent(t.title, team.history)?.name === agent.name,
-        );
+        const tasks = threads.filter((t) => member(t)?.name === agent.name);
         const recent = tasks[0];
         const status = tasks.some((t) => feedStatus(t) === "needs-you")
           ? "needs-you"
@@ -185,7 +179,11 @@ export function AgentDirectory({
                 )}
                 {recent && (
                   <span className="flex gap-2 text-xs text-muted-foreground">
-                    <span className="truncate">{recent.title.slice(agent.name.length + 3)}</span>
+                    <span className="truncate">
+                      {recent.title.startsWith(agent.name + " · ")
+                        ? recent.title.slice(agent.name.length + 3)
+                        : recent.title}
+                    </span>
                     <span className="shrink-0">
                       <PostTime timestamp={activityTime(recent)} />
                     </span>

@@ -23,6 +23,12 @@ fetch() {
   curl --disable --fail --silent --location --proto '=https' --proto-redir '=https' \
     --connect-timeout 4 --max-time "$1" --max-filesize "$2" --output "$3" "$4"
 }
+# A staged upgrade may already be waiting while an older app is still open.
+current=$(cat "$store/current" 2>/dev/null || echo 0)
+if [[ "$current" =~ ^[1-9][0-9]*$ ]] && (( current > installed )) &&
+   [[ -x "$store/$current/Runtime/t3" && -s "$store/$current/Runtime/client/index.html" ]]; then
+  exit 0
+fi
 printf 'Checking for Relay updates…\n'
 fetch 8 512 "$stage/manifest" "$origin/latest/download/relay-mac.txt"
 read -r build sha checksum extra < "$stage/manifest"

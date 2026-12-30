@@ -24,7 +24,6 @@ import type {
 } from "@t3tools/client-runtime/state/shell";
 import {
   activityTime,
-  assignedAgent,
   assistant,
   feedStatus,
   relayPost,
@@ -124,7 +123,7 @@ export function Post(props: CardProps) {
   });
   const start = useOrchestrationCommand(startComposerTurn, { reportFailure: false });
   const team = use(TeamContext);
-  const agent = assignedAgent(thread.title, team.history);
+  const agent = team.member(thread);
   const name = agent?.name || thread.runtime?.providerName || thread.providerInstanceId;
   const title = agent ? thread.title.slice(agent.name.length + 3) : thread.title;
   const state = feedStatus(thread);

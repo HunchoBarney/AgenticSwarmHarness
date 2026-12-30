@@ -1,3 +1,4 @@
+import * as Clock from "effect/Clock";
 import { usageForTurns } from "../relayFeed.ts";
 import { msg } from "gt-i18n";
 import { translatableMessage } from "../errors/translatable.ts";
@@ -130,6 +131,10 @@ export function createOrchestrationEnvironmentAtoms<R, E>(
       ? {}
       : { onAnswer: options.onCheckpointDiffAnswer };
   const shellState = options.shellState;
+  const counters = new WeakMap<
+    RpcSession,
+    Map<ThreadId, { revision: string; usage: ReturnType<typeof usageForTurns>; at: number }>
+  >();
   const liveTurnItem = createEnvironmentRpcQueryAtomFamily(runtime, {
     label: "environment-data:orchestration:turn-item",
     tag: ORCHESTRATION_V2_WS_METHODS.getTurnItem,
@@ -163,19 +168,46 @@ export function createOrchestrationEnvironmentAtoms<R, E>(
       label: "environment-data:orchestration:relay-token-usage",
       staleTimeMs: 60_000,
       idleTtlMs: 90_000,
-      execute: (input: { readonly threadIds: readonly ThreadId[]; readonly revision: string }) =>
-        Effect.forEach(
+      execute: Effect.fn("orchestration.relayTokenUsage")(function* (input: {
+        readonly threadIds: readonly ThreadId[];
+        readonly revisions: readonly string[];
+        readonly refresh: number;
+      }) {
+        const now = yield* Clock.currentTimeMillis;
+        const session = yield* currentSession();
+        let cache = counters.get(session);
+        if (!cache) {
+          cache = new Map();
+          counters.set(session, cache);
+        }
+        const entries = cache;
+        return yield* Effect.forEach(
           input.threadIds,
-          (threadId) =>
-            request(ORCHESTRATION_V2_WS_METHODS.getThreadProjection, {
+          (threadId, i) => {
+            const revision = input.revisions[i] ?? "";
+            const prior = entries.get(threadId);
+            if (
+              prior?.revision === revision &&
+              prior.at + 60_000 > now &&
+              prior.at >= input.refresh
+            )
+              return Effect.succeed(prior.usage);
+            return request(ORCHESTRATION_V2_WS_METHODS.getThreadProjection, {
               threadId,
               fields: ["providerTurns"],
             }).pipe(
-              Effect.map((p) => usageForTurns(p.providerTurns)),
+              Effect.map((p) => {
+                const usage = usageForTurns(p.providerTurns);
+                if (entries.size > 2000) entries.clear();
+                entries.set(threadId, { revision, usage, at: now });
+                return usage;
+              }),
               Effect.orElseSucceed(() => null),
-            ),
+            );
+          },
           { concurrency: 3 },
-        ),
+        );
+      }),
     }),
     threadTitles: createEnvironmentQueryAtomFamily(runtime, {
       label: "environment-data:orchestration:thread-titles",

@@ -346,6 +346,25 @@ describe("V2 environment commands", () => {
           ...(mode === "queue" || mode === "start" ? {} : { deliveryIntent: mode }),
         });
       }
+      const targetRunId = RunId.make("working-run");
+      yield* startThreadTurn({
+        commandId: CommandId.make("notice-93"),
+        threadId: v2ThreadId,
+        steerTarget: targetRunId,
+        message: {
+          messageId: MessageId.make("notice-93"),
+          role: "user",
+          text: "[SwarmChat] @Maya: boundary 93",
+          attachments: [],
+        },
+        interactionMode: "default",
+        runtimeMode: "approval-required",
+      }).pipe(Effect.provideService(EnvironmentSupervisor.EnvironmentSupervisor, supervisor));
+      expect(commands.at(-1)).toMatchObject({
+        type: "message.dispatch",
+        dispatchMode: { type: "steer_active", targetRunId },
+      });
+      expect(commands.at(-1)).not.toHaveProperty("deliveryIntent");
       expect(projectionRequests).toEqual([]);
     }).pipe(Effect.provide(layerTestRandom)),
   );

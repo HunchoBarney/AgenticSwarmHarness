@@ -16,7 +16,6 @@ import {
   ChevronRight,
 } from "lucide-react";
 import {
-  assignedAgent,
   assistant,
   feedStatus,
   readmeSummary,
@@ -81,7 +80,7 @@ function Activity({ threads, show, allAgents }: Pick<Props, "threads" | "show" |
   const gt = useGT();
   const [expanded, setExpanded] = useState(false);
   const recent = threads
-    .filter((t) => assignedAgent(t.title, team.history))
+    .filter((t) => team.member(t))
     .toSorted((a, b) => {
       const priority = (t: EnvironmentThreadShell) =>
         feedStatus(t) === "needs-you" ? 0 : feedStatus(t) === "working" ? 1 : 2;
@@ -114,7 +113,7 @@ function Activity({ threads, show, allAgents }: Pick<Props, "threads" | "show" |
         </p>
       )}
       {recent.slice(0, expanded ? undefined : 8).map((thread) => {
-        const agent = assignedAgent(thread.title, team.history);
+        const agent = team.member(thread);
         const name = agent?.name ?? thread.runtime?.providerName ?? thread.providerInstanceId;
         const title = agent ? thread.title.slice(name.length + 3) : thread.title;
         const status = feedStatus(thread);

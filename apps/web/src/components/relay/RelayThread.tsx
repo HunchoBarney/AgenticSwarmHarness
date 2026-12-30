@@ -2,7 +2,7 @@ import { lazy, Suspense, use } from "react";
 import { T } from "gt-react";
 import { LoaderCircle } from "lucide-react";
 import type { EnvironmentThreadShell } from "@t3tools/client-runtime/state/shell";
-import { assignedAgent, feedStatus } from "@t3tools/client-runtime/relay-feed";
+import { feedStatus } from "@t3tools/client-runtime/relay-feed";
 import { scopeThreadRef } from "@t3tools/client-runtime/environment";
 import { ComposerHandleContext } from "../../composerHandleContext";
 import { useComposerDraftStore } from "../../composerDraftStore";
@@ -19,7 +19,7 @@ export function RelayThread({
   thread: EnvironmentThreadShell;
   changes: () => void;
 }) {
-  const member = assignedAgent(thread.title, use(TeamContext).history);
+  const member = use(TeamContext).member(thread);
   const ref = scopeThreadRef(thread.environmentId, thread.id);
   const labels = useRelayLabels();
   const state = feedStatus(thread);

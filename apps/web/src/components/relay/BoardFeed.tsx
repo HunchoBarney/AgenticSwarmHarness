@@ -1,7 +1,6 @@
 import { use, useRef, useState } from "react";
 import { T, useGT } from "gt-react";
 import {
-  ArrowUp,
   Bookmark,
   FileDiff,
   LoaderCircle,
@@ -11,35 +10,25 @@ import {
   UserRound,
   X,
 } from "lucide-react";
-import { scopedThreadKey } from "@t3tools/client-runtime/environment";
+import { projectKey } from "./project";
+import { ReviewChanges } from "./ReviewChanges";
+import { usePrimaryEnvironmentId } from "../../state/environments";
+import { NewTask } from "./NewTask";
+import { TokenUsage } from "./RepoInsights";
 import type { ThreadId } from "@t3tools/contracts/baseSchemas";
 import type {
   EnvironmentProject,
   EnvironmentThreadShell,
 } from "@t3tools/client-runtime/state/shell";
-import {
-  assignedAgent,
-  feedStatus,
-  relayMentions,
-  localScreenshot,
-} from "@t3tools/client-runtime/relay-feed";
+import { feedStatus, localScreenshot } from "@t3tools/client-runtime/relay-feed";
 import { useAssetUrlState } from "../../assets/assetUrls";
-import { useConnectedEnvironmentIds } from "../../state/environments";
 import { Button } from "../ui/button";
-import { ComposerSurface, composerMainSurfaceClassName } from "../chat/ComposerSurface";
+import { toastManager } from "../ui/toast";
 import { Avatar, useRelayLabels } from "./Identity";
 import { TeamContext } from "./roster";
-import { MentionInput } from "./MentionInput";
 import { ExpandableText, PostTime } from "./PostText";
 import { useDiscussions, stopDiscussion } from "./DiscussionHost";
-import {
-  isActive,
-  isStarting,
-  useInterrupt,
-  usePostBoard,
-  type Snapshot,
-  type Worker,
-} from "./Swarm";
+import { isActive, isStarting, useInterrupt, stopBoard, type Snapshot, type Worker } from "./Swarm";
 import styles from "./home.module.css";
 
 type Base = {
@@ -56,24 +45,31 @@ type Actions = {
 type Message = Snapshot["messages"][number];
 
 export function StopSwarm({ project, data, threads }: Base) {
-  const team = use(TeamContext);
+  const gt = useGT();
   const discussions = useDiscussions().filter(
     (d) => d.environmentId === project.environmentId && d.projectId === project.id,
   );
   const interrupt = useInterrupt();
   const running = new Map<ThreadId, Worker | undefined>();
-  for (const t of threads)
-    if (assignedAgent(t.title, team.history) && isActive(t)) running.set(t.id, undefined);
-  for (const task of data.tasks)
-    for (const w of task.workers) if (isStarting(w)) running.set(w.threadId, w);
+  const owners = new Map(
+    data.tasks.flatMap((task) => task.workers.map((w) => [w.threadId, w] as const)),
+  );
+  for (const w of owners.values()) {
+    const t = threads.find((t) => t.id === w.threadId);
+    if (isStarting(w) || (t && isActive(t))) running.set(w.threadId, w);
+  }
   if (!running.size && !discussions.length) return null;
   return (
     <Button
       size="sm"
       variant="destructive"
       onClick={() => {
+        void stopBoard(projectKey(project), {}).catch(() =>
+          toastManager.add({ type: "error", title: gt`SwarmChat unavailable` }),
+        );
         for (const d of discussions) stopDiscussion(d.messageId);
-        for (const [id, job] of running) void interrupt(project.environmentId, id, job);
+        for (const [id, job] of running)
+          void interrupt(project.environmentId, id, job, false, true);
       }}
     >
       <Square />
@@ -167,54 +163,28 @@ function Topic({
 }: Omit<Base, "data"> & Actions & { workers: readonly Worker[]; messages: Message[] }) {
   const gt = useGT();
   const labels = useRelayLabels();
-  const team = use(TeamContext);
   const interrupt = useInterrupt();
-  const publish = usePostBoard();
-  // Hide only old history on mount. Never remove a post as a new reply arrives.
+  const local = usePrimaryEnvironmentId() === project.environmentId;
+  const [retry, retryAgent] = useState<string | null>(null);
   const [hidden, hide] = useState(() => (messages.length > 30 ? messages.length - 21 : 0));
-  const [writing, write] = useState(false);
-  const [draft, edit] = useState("");
-  const [error, fail] = useState("");
-  const [pending, send] = useState(false);
-  const input = useRef<HTMLTextAreaElement>(null);
-  const busy = useRef(false);
-  const online = useConnectedEnvironmentIds().includes(project.environmentId);
+  const [writing, write] = useState<string | null>(null);
+  const [usage, showUsage] = useState(false);
   const peers = workers.map((worker) => ({
     worker,
     thread: threads.find((t) => t.id === worker.threadId),
   }));
-  const checkout = peers.find((p) => p.thread)?.thread;
+  const active = peers.filter(
+    ({ worker, thread }) => isStarting(worker) || (thread && isActive(thread)),
+  );
+  const checkout =
+    peers.find((p) => p.worker.name === retry)?.thread ??
+    peers.find((p) => p.worker.name === messages.find((m) => m.id === writing)?.author)?.thread ??
+    peers.find((p) => p.thread)?.thread;
   const root = messages[0]!.root;
   const rows = hidden ? [messages[0]!, ...messages.slice(1 + hidden)] : messages;
-  const bookmarkKey = checkout
-    ? scopedThreadKey({ environmentId: project.environmentId, threadId: checkout.id })
-    : "";
+  const bookmarkKey = "board:" + projectKey(project) + "#" + root;
   const bookmarked = saved.includes(bookmarkKey);
-  async function submit() {
-    if (!draft.trim() || !checkout || !online || busy.current) return;
-    if (relayMentions(draft, team.history).some((n) => !team.agents.some((a) => a.name === n))) {
-      fail(gt`Enable this agent or choose an available agent in Agents.`);
-      return;
-    }
-    busy.current = true;
-    send(true);
-    fail("");
-    try {
-      await publish({
-        project,
-        checkout,
-        request: draft,
-        attachments: [],
-        reply: { root, peers: peers.filter((p) => p.thread).map((p) => p.worker) },
-      });
-      edit("");
-      write(false);
-    } catch {
-      fail(gt`Could not send. Your draft is still here.`);
-    }
-    send(false);
-    busy.current = false;
-  }
+  const linked = peers.flatMap((p) => (p.thread ? [p.thread] : []));
   return (
     <article className={styles["relay-post"]}>
       {rows.map((m, i) => (
@@ -228,11 +198,28 @@ function Topic({
               <T>Earlier posts</T> ({messages.length - rows.length})
             </button>
           )}
+          {m.parent && m.parent !== root && (
+            <span className="ms-10 text-xs text-muted-foreground">{gt`Replying to ${{ name: messages.find((row) => row.id === m.parent)?.author ?? "Home" }}`}</span>
+          )}
           <PublicMessage
             message={m}
             thread={peers.find((p) => p.worker.name === m.author)?.thread}
             open={open}
           />
+          {i > 0 && (
+            <Button
+              variant="ghost"
+              size="xs"
+              className="ms-9 mb-2"
+              onClick={() => {
+                retryAgent(null);
+                write(writing === m.id ? null : m.id);
+              }}
+            >
+              <MessageCircle />
+              <T>Reply</T>
+            </Button>
+          )}
           {i === 0 && (
             <div className="ms-10 -mt-3 mb-3 flex flex-wrap gap-x-4 gap-y-1">
               {peers.map(({ worker, thread }) => {
@@ -265,6 +252,33 @@ function Topic({
                         {labels[state]}
                       </span>
                     </button>
+                    {thread && (
+                      <Button
+                        variant="ghost"
+                        size="icon-xs"
+                        aria-label={gt`Changes by ${{ name }}`}
+                        onClick={() => changes(thread.id)}
+                      >
+                        <FileDiff />
+                      </Button>
+                    )}
+                    {state === "failed" && (
+                      <Button
+                        variant="ghost"
+                        size="xs"
+                        onClick={() => {
+                          retryAgent(worker.name);
+                          write(root);
+                        }}
+                      >
+                        <T>Retry</T>
+                      </Button>
+                    )}
+                    {worker.state === "stopping" && (
+                      <span>
+                        <T>Stopping…</T>
+                      </span>
+                    )}
                     {(isStarting(worker) || (thread && isActive(thread))) && (
                       <Button
                         size="icon-sm"
@@ -286,79 +300,75 @@ function Topic({
         </div>
       ))}
       <div className={styles["post-body"] + " ms-10"}>
-        {checkout && (
-          <footer>
+        <footer>
+          <button
+            aria-expanded={!!writing}
+            aria-label={gt`Reply on Home`}
+            onClick={() => {
+              retryAgent(null);
+              write(writing ? null : root);
+            }}
+          >
+            <MessageCircle size={16} />
+            {messages.length - 1 || null}
+          </button>
+          {!!linked.length && (
+            <button aria-expanded={usage} onClick={() => showUsage(!usage)}>
+              <T>Usage</T>
+            </button>
+          )}
+          {!!active.length && (
             <button
-              aria-expanded={writing}
-              aria-label={gt`Reply on Home`}
               onClick={() => {
-                write(!writing);
-                requestAnimationFrame(() => input.current?.focus());
+                void stopBoard(projectKey(project), { root }).catch(() =>
+                  toastManager.add({ type: "error", title: gt`SwarmChat unavailable` }),
+                );
+                for (const { worker } of active)
+                  void interrupt(project.environmentId, worker.threadId, worker, false, true);
               }}
             >
-              <MessageCircle size={16} />
-              {messages.length - 1 || null}
+              <Square size={13} />
+              <T>Stop task</T>
             </button>
-            <button aria-label={gt`Changes`} onClick={() => changes(checkout.id)}>
-              <FileDiff size={16} />
-            </button>
-            <button
-              aria-label={bookmarked ? gt`Remove bookmark` : gt`Bookmark`}
-              aria-pressed={bookmarked}
-              onClick={() => toggle(bookmarkKey)}
-            >
-              <Bookmark size={16} fill={bookmarked ? "currentColor" : "none"} />
-            </button>
-          </footer>
-        )}
+          )}
+          <button
+            aria-label={bookmarked ? gt`Remove bookmark` : gt`Bookmark`}
+            aria-pressed={bookmarked}
+            onClick={() => toggle(bookmarkKey)}
+          >
+            <Bookmark size={16} fill={bookmarked ? "currentColor" : "none"} />
+          </button>
+        </footer>
       </div>
+      {usage && <TokenUsage project={project} threads={linked} show={() => {}} detail />}
+      {local && !active.length && linked.some((t) => !!t.worktreePath) && (
+        <ReviewChanges project={project} root={root} threads={linked} open={open} />
+      )}
       {writing && (
-        <form
-          className={styles["post-reply"]}
-          onSubmit={(e) => {
-            e.preventDefault();
-            void submit();
-          }}
-        >
-          <ComposerSurface.Shell>
-            <ComposerSurface.Host>
-              <div className={composerMainSurfaceClassName()}>
-                <MentionInput
-                  rows={2}
-                  ref={input}
-                  value={draft}
-                  onValue={edit}
-                  disabled={pending}
-                  aria-label={gt`Reply on Home`}
-                  placeholder={gt`Ask the team or @mention an agent`}
-                  onKeyDown={(e) => {
-                    if (e.key === "Escape") write(false);
-                    if (e.key === "Enter" && !e.shiftKey && !e.nativeEvent.isComposing) {
-                      e.preventDefault();
-                      void submit();
-                    }
-                  }}
-                />
-                <div className="flex items-center justify-end px-2 pb-2">
-                  {error && (
-                    <span className="me-auto text-xs text-destructive" role="alert">
-                      {error}
-                    </span>
-                  )}
-                  <Button
-                    size="icon-sm"
-                    type="submit"
-
-                    aria-label={gt`Submit message`}
-                    disabled={pending || !draft.trim() || !online || !team.agents.length}
-                  >
-                    <ArrowUp />
-                  </Button>
-                </div>
-              </div>
-            </ComposerSurface.Host>
-          </ComposerSurface.Shell>
-        </form>
+        <div className="ms-10 mt-2">
+          <NewTask
+            key={writing + (retry ?? "")}
+            initialText={
+              retry ? "@" + retry + " Please retry your part of the original request." : ""
+            }
+            inline
+            initialProject={projectKey(project)}
+            projects={[project]}
+            initialChoices={
+              checkout ? { model: checkout.modelSelection, mode: checkout.runtimeMode } : {}
+            }
+            reply={{
+              root,
+              parent: writing,
+              ...(retry ? { target: retry } : {}),
+              peers: peers.filter((p) => p.thread).map((p) => p.worker),
+            }}
+            assigned={() => {
+              write(null);
+              retryAgent(null);
+            }}
+          />
+        </div>
       )}
     </article>
   );
@@ -367,12 +377,14 @@ function Topic({
 export function BoardFeed({
   data,
   query,
+  roots,
   filter,
   error,
   ...props
-}: Base & Actions & { error: boolean; query: string; filter: string }) {
+}: Base & Actions & { error: boolean; query: string; filter: string; roots: Set<string> | null }) {
   const groups = new Map<string, Message[]>();
   for (const m of data.messages) {
+    if (roots && !roots.has(m.root)) continue;
     const rows = groups.get(m.root) ?? [];
     rows.push(m);
     groups.delete(m.root);
