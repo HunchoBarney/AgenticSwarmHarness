@@ -144,7 +144,7 @@
       "ignoreDependencies": ["@astrojs/check", "@t3tools/docs"],
     },
     "apps/mobile-nitro": {
-      "entry": ["scripts/ios-release-identity.ts"],
+      "entry": ["src/index.tsx!", "scripts/ios-release-identity.ts"],
       // Nitro UI loads the bundler plugin by its path in app.json.
       "ignore": ["bundler/stripImportMetaEnv.ts"],
     },

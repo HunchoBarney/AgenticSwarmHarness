@@ -20,6 +20,23 @@ test -x "$app/Runtime/t3"
 test "$(cat "$app/BUILD")" = "$build"
 export HOME="$temp/Test Home" DO_NOT_TRACK=1
 mkdir -p "$HOME/project"
+# Apply the exact packaged ZIP through the Mac updater before starting the server.
+# Substitute only the HTTP transport so no draft needs to be made public.
+mkdir "$temp/bin" "$temp/versions"
+cat > "$temp/bin/curl" <<'STUB'
+#!/bin/bash
+set -eu
+while [[ "$1" != --output ]]; do shift; done
+case "$3" in
+  */relay-mac.txt) cp release/relay-mac.txt "$2" ;;
+  */Relay-Mac.zip) cp release/Relay-Mac.zip "$2" ;;
+  *) exit 1 ;;
+esac
+STUB
+chmod +x "$temp/bin/curl"
+PATH="$temp/bin:$PATH" /bin/bash "$app/update.sh" "$temp/versions" 1
+test "$(cat "$temp/versions/current")" = "$build"
+app="$temp/versions/$build"
 "$app/Runtime/t3" --version
 "$app/Runtime/t3" --base-dir "$HOME/state" --host 127.0.0.1 --port 39158 \
   --no-browser --auto-bootstrap-project-from-cwd "$HOME/project" > "$temp/server.log" 2>&1 &

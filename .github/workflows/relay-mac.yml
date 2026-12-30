@@ -11,7 +11,7 @@ permissions:
   contents: read
 
 concurrency:
-  group: relay-mac-release
+  group: relay-mac-build
   cancel-in-progress: false
 
 jobs:
@@ -25,9 +25,21 @@ jobs:
           fetch-depth: 0
           persist-credentials: false
       - uses: ./.github/actions/setup-ci-deps
-      - name: Check the feed and updater
+      - name: Check the feed, usage history, limits and updater
         run: |
-          vp test run packages/client-runtime/src/relayFeed.test.ts
+          node_modules/.bin/vp test run \
+            packages/client-runtime/src/relayFeed.test.ts \
+            packages/shared/src/usageFormat.test.ts \
+            packages/shared/src/usageLimits.test.ts \
+            packages/shared/src/usageMerge.test.ts \
+            apps/server/src/provider/codexUsageLimits.test.ts \
+            apps/server/src/provider/TurnTokenUsage.test.ts \
+            apps/server/src/provider/Drivers/codexUsage.test.ts \
+            apps/server/src/usage/UsageService.test.ts \
+            apps/server/src/usage/UsageLimitSources.test.ts \
+            apps/web/src/components/usage/usagePriceForm.test.ts \
+            apps/web/src/components/usage/usagePriceTable.test.ts \
+            apps/web/src/components/usage/usagePriceTargets.test.ts
           bash scripts/relay/test-updates.sh
       - name: Build the full web client
         working-directory: apps/web
@@ -47,7 +59,7 @@ jobs:
 
   verify:
     needs: build
-    runs-on: macos-15
+    runs-on: macos-latest
     timeout-minutes: 10
     steps:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
