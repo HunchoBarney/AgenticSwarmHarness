@@ -19,6 +19,7 @@ import type {
 } from "@t3tools/client-runtime/state/shell";
 import {
   boardRecipients,
+  boardLead,
   discussionTurn,
   feedStatus,
   type RelayCheckout,
@@ -73,6 +74,8 @@ const Board = Schema.Struct({
       key: Schema.String,
       at: Schema.String,
       workers: Schema.Array(Worker),
+      lead: Schema.optional(Schema.String),
+      directCount: Schema.optional(Schema.Number),
     }),
   ),
 });
@@ -381,7 +384,10 @@ function Delivery({
           t.latestRun?.runId !== run?.id
         )
           return;
-        if (!(await request(repo, "check", { delivery }))) return;
+        if (!(await request(repo, "check", { delivery }))) {
+          refresh(repo);
+          return;
+        }
         const result = await start({
           environmentId,
           input: {
@@ -639,6 +645,7 @@ export function usePostBoard() {
     }
     const { environmentId, id: projectId } = project;
     const invited = boardRecipients(text, team.agents);
+    const lead = boardLead(invited, team.lead);
     watch(repo);
     if (!invited.length)
       throw new Error(gt`Enable this agent or choose an available agent in Agents.`);
@@ -672,6 +679,7 @@ export function usePostBoard() {
     const info = decodeAddress(
       await request(repo, "post", {
         key,
+        lead,
         workers: jobs.map(({ name, threadId, messageId, state }) => ({
           name,
           threadId,
@@ -723,6 +731,7 @@ export function usePostBoard() {
             root: info.root,
             id: info.id,
             invited,
+            lead,
             command:
               '"$HOME/Library/Application Support/Relay/SwarmChat/' +
               info.folder +
@@ -759,26 +768,32 @@ export function usePostBoard() {
       // A fresh T3 worktree per concurrent writer. A reply resumes each
       // participant's own checkout, never a teammate's working directory.
       const isolate = jobs.length > 1 || !!newWorktreeRoot;
-      await Promise.all(
-        jobs.map((job) => {
-          const previous = reply?.peers.find((w) => w.threadId === job.threadId);
-          const existing =
-            previous && readThreadShell(scopeThreadRef(environmentId, previous.threadId));
-          if (existing)
-            return wake(
-              job,
-              reply?.keepSettings
-                ? existing
-                : {
-                    ...existing,
-                    modelSelection: checkout.modelSelection,
-                    runtimeMode: checkout.runtimeMode,
-                    interactionMode: checkout.interactionMode,
-                  },
-            );
-          return wake(job, checkout, isolate ? project.workspaceRoot : undefined);
-        }),
-      );
+      const startOne = (job: Job) => {
+        const previous = reply?.peers.find((w) => w.threadId === job.threadId);
+        const existing =
+          previous && readThreadShell(scopeThreadRef(environmentId, previous.threadId));
+        if (existing)
+          return wake(
+            job,
+            reply?.keepSettings
+              ? existing
+              : {
+                  ...existing,
+                  modelSelection: checkout.modelSelection,
+                  runtimeMode: checkout.runtimeMode,
+                  interactionMode: checkout.interactionMode,
+                },
+          );
+        return wake(job, checkout, isolate ? project.workspaceRoot : undefined);
+      };
+      // Give the lead the first provider slot. Workers fetch its actual plan
+      // through SwarmChat before touching their independent worktrees.
+      const first = jobs.find((job) => job.name === lead);
+      const rest = jobs.filter((job) => job !== first);
+      if (first && !(await startOne(first))) {
+        for (const job of rest) cancelled.add(job.messageId);
+      }
+      await Promise.all(rest.map(startOne));
     }
     void launch().catch(() =>
       toastManager.add({ type: "error", title: gt`SwarmChat unavailable` }),

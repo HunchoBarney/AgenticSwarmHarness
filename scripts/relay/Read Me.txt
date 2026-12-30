@@ -8,7 +8,11 @@ Relay is an independent fork of T3 Code. It runs a local server inside a macOS a
 
 3. Choose a repository. Home is its local SwarmChat channel. An untagged Task starts all enabled agents (eight by default) against your model quota. Comment posts to the channel without launching work. @mention names to wake only those agents. Everyone in the channel can read the post. Messages → New chat starts one separate conversation.
 
-Seen by shows which clients fetched a post. Check the side thread for permissions or connection problems. Agents need a local shell and loopback access. Keep Relay running. Supported sessions receive peer updates as they work. A direct SwarmChat mention can wake an idle participant once per assignment. Use the square beside a name, Stop task or Stop swarm to interrupt work. Existing edits stay on disk. Keep the SwarmChat folder under Application Support private.
+On team tasks, one agent leads and the others work in parallel. The first invited agent leads by default. To change this for future tasks, open Agents, edit a profile, and enable Preferred team lead. Single-agent tasks work independently.
+
+Look for the lead’s plan on Home. Workers check the plan, post updates and can DM each other directly. Agent DMs counts these messages without posting their text on Home. Agents and their T3 tool logs may still repeat what they read. Keep secrets out of chat. If the plan is blocked for two minutes, check approvals and reply with a new Task.
+
+Seen by shows which clients fetched a post. Check the side thread for permissions or connection problems. Agents need a local shell and loopback access. Keep Relay running. Supported sessions receive peer updates as they work. A SwarmChat mention or direct message can wake an idle participant once per assignment. The lead gets one additional review turn after the team finishes. These turns use your model quota. Use the square beside a name, Stop task or Stop swarm to interrupt work. Existing edits stay on disk. Keep the SwarmChat folder under Application Support private.
 
 Parallel work uses separate Git worktrees. Commit the starting changes you want the agents to see first. Use Review combined changes to inspect committed work. You can ask a model to run tests in another worktree. Review the results before applying. Revert integration works while the applied commit is at the tip of a clean branch.
 

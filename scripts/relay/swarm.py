@@ -9,6 +9,7 @@ import sqlite3
 import uuid
 import sys
 import threading
+import time
 
 ROOT = Path(__file__).resolve().parent
 sys.path.insert(0, str(ROOT))
@@ -18,6 +19,9 @@ from swarmchat.client import Client
 from swarmchat.store import read_json
 
 HUMAN = "relay.user"
+INACTIVE = {"stopped", "cancelled", "interrupted", "failed", "rolled_back"}
+TERMINAL = INACTIVE | {"completed"}
+PLAN = "Team plan\n"
 BASE = Path.home() / "Library/Application Support/Relay/SwarmChat"
 
 
@@ -46,6 +50,13 @@ class Home:
             CREATE TABLE IF NOT EXISTS inbox(id TEXT PRIMARY KEY, thread TEXT UNIQUE, body TEXT);
             CREATE TABLE IF NOT EXISTS cursors(thread TEXT PRIMARY KEY, pos INTEGER,
                 stopped INTEGER DEFAULT 0, wakes INTEGER DEFAULT 0, batches INTEGER DEFAULT 0);
+            CREATE TABLE IF NOT EXISTS seats(thread TEXT PRIMARY KEY, root TEXT, post TEXT, member TEXT,
+                UNIQUE(root,member));
+            CREATE INDEX IF NOT EXISTS seat_assignment ON seats(post);
+            CREATE TABLE IF NOT EXISTS teams(post TEXT PRIMARY KEY, lead TEXT, plan TEXT, reviewed INTEGER DEFAULT 0);
+            CREATE TABLE IF NOT EXISTS directs(msg TEXT PRIMARY KEY, post TEXT, sender TEXT, recipient TEXT,
+                notified INTEGER DEFAULT 0);
+            CREATE INDEX IF NOT EXISTS unread_direct ON directs(post,recipient,notified);
         """)
         for key, task in read_json(str(self.folder / "links.json"), {}).items():
             self.db.execute("INSERT OR IGNORE INTO tasks VALUES (?,?)", (key, json.dumps(task)))
@@ -172,8 +183,10 @@ class Home:
             if msg in self.rows and self.rows[msg]["author"].lower() == member:
                 continue
             seen.setdefault(msg, []).append(self.store.display(member))
+        counts = dict(self.db.execute("SELECT post,COUNT(*) FROM directs GROUP BY post"))
         return {"messages": [dict(m, seen=sorted(set(m["seen"] + seen.get(m["id"], [])))) for m in rows],
-                "tasks": [dict(t, workers=[{k: v for k, v in w.items() if k != "sent"}
+                "tasks": [dict(t, directCount=counts.get(t["id"], 0) if not t["key"].startswith("peer-") else 0,
+                          workers=[{k: v for k, v in w.items() if k != "sent"}
                           for w in t["workers"]]) for t in self.links.values() if t["workers"]],
                 "revision": revision, "more": more,
                 "mentions": [m["id"] for m in self.rows.values() if HUMAN in m["mentions"]]}
@@ -214,50 +227,105 @@ class Home:
         self.collect()
         result = []
         latest = self.latest()
-        # Cursors belong to a T3 thread, so a second topic in the same repo
-        # cannot steer the wrong run. Existing Build 11 tasks start dormant.
-        for thread, pos, stopped, wakes, batches in self.db.execute("SELECT * FROM cursors"):
+        by_post = {}
+        for task, worker in latest.values():
+            by_post.setdefault(task["id"], {})[worker["name"]] = worker
+        cursors = list(self.db.execute("SELECT * FROM cursors"))
+        # Explicit DMs take priority over public progress. Only send a pointer
+        # through T3. Reading the message itself needs the recipient's login.
+        for thread, pos, stopped, wakes, batches in cursors:
             task, w = latest[thread]
-            if stopped or w["name"] not in self.roster or w.get("state") in (
-                    "stopped", "cancelled", "interrupted", "failed", "rolled_back"):
+            if stopped or w["name"] not in self.roster or w.get("state") in INACTIVE or w.get("state") == "stopping":
                 continue
             pending = self.db.execute("SELECT body FROM inbox WHERE thread=?", (thread,)).fetchone()
             if pending:
                 result.append(json.loads(pending[0]))
                 continue
-            if pos >= self.version or batches >= 12:
+            if batches >= 12:
                 continue
             member = w["name"].lower()
-            events = []
-            for row in reversed(self.rows.values()):
-                if row["seq"] <= pos:
-                    break
-                if (row["root"] == task["root"] and not row["human"] and
-                        row["author"].lower() != member and row["text"].strip()):
-                    events.append(row)
-            events.reverse()
-            # Only explicit peer requests may resume an idle worker. Mirrored
-            # model output cannot recursively wake the entire team.
-            direct = any(member in m["mentions"] and not self.db.execute(
-                "SELECT 1 FROM outbox WHERE msg=?", (m["id"],)).fetchone() for m in events)
             idle = w.get("state") == "completed"
-            if not events or (idle and (not direct or wakes >= 1)):
-                self.db.execute("UPDATE cursors SET pos=? WHERE thread=?", (self.version, thread))
+            notice = {"key": task["key"], "root": task["root"], "threadId": thread,
+                      "messageId": w.get("ownerMessageId", w["messageId"]), "name": w["name"], "pos": pos}
+            direct = self.db.execute("""
+                SELECT msg,sender FROM directs d WHERE post=? AND recipient=? AND NOT notified
+                AND NOT EXISTS (SELECT 1 FROM receipts r WHERE r.msg=d.msg AND r.member=d.recipient)
+                ORDER BY rowid LIMIT 6
+            """, (task["id"], member)).fetchall() if task.get("lead") else []
+            if direct and (not idle or not wakes):
+                senders = ", ".join(sorted({"@" + self.store.display(sender) for _, sender in direct}))
+                notice.update(dms=[msg for msg, _ in direct], direct=not wakes,
+                              text=f"SwarmChat DM from {senders}. Run your home {task['root']} command now. "
+                              f"Reply via dm {task['id']} NAME 'message'. Do not quote DMs on Home.")
+            elif pos < self.version:
+                self.public_notice(notice, task, member, pos, idle, wakes)
+            if "text" in notice:
+                result.append(self.queue(notice))
+
+        # Check after every mailbox has been populated. Wait for the actual
+        # workers, including their DM follow-ups. A review is a single separate
+        # allowance and cannot recursively schedule another review.
+        busy = {d["root"] for d in result}
+        for thread, _, stopped, _, _ in cursors:
+            task, w = latest[thread]
+            if (not task.get("lead") or w["name"] != task["lead"] or w["name"] not in self.roster or
+                    stopped or task["root"] in busy or w.get("state") != "completed"):
                 continue
-            batch = events[:6]
-            direct = any(member in m["mentions"] and not self.db.execute(
-                "SELECT 1 FROM outbox WHERE msg=?", (m["id"],)).fetchone() for m in batch)
-            if idle and not direct:
-                batch = [next(m for m in events if member in m["mentions"] and not self.db.execute(
-                    "SELECT 1 FROM outbox WHERE msg=?", (m["id"],)).fetchone())]
-                direct = True
-            notice = {"delivery": str(uuid.uuid4()), "key": task["key"], "root": task["root"],
-                      "threadId": thread, "messageId": w.get("ownerMessageId", w["messageId"]), "name": w["name"],
-                      "direct": direct and wakes < 1, "pos": batch[-1]["seq"],
-                      "text": "\n".join(f'@{m["author"]} ({m["id"]}): {m["text"][:2000]}' for m in batch)}
-            self.db.execute("INSERT INTO inbox VALUES (?,?,?)", (notice["delivery"], thread, json.dumps(notice)))
-            result.append(notice)
+            post = task["id"]
+            group = by_post[post]
+            if len(group) < 2 or any(p.get("state") not in TERMINAL for p in group.values()):
+                continue
+            original = self.links[task.get("assignment", task["key"])]
+            if len(original["workers"]) != len(group):
+                continue
+            if not self.db.execute("SELECT 1 FROM teams WHERE post=? AND plan IS NOT NULL AND NOT reviewed",
+                                   (post,)).fetchone():
+                continue
+            summary = ", ".join(f"{n} ({p['state']})" for n, p in group.items() if n != w["name"])
+            result.append(self.queue({
+                "key": task["key"], "root": task["root"], "threadId": thread, "name": w["name"],
+                "messageId": w.get("ownerMessageId", w["messageId"]), "pos": self.version, "direct": True,
+                "review": post, "text": f"Lead review for {post}. Worker turns ended: {summary}. "
+                f"Read the whole discussion with read --thread {task['root']} and check your DMs. "
+                "Verify reported commits and checks where possible. Give Karan one concise Home summary "
+                "of results, risks and unresolved work. Distinguish reported results from verified ones. "
+                "Do not delegate again, merge or push."}))
         return result
+
+    def queue(self, notice):
+        notice["delivery"] = str(uuid.uuid4())
+        self.db.execute("INSERT INTO inbox VALUES (?,?,?)",
+                        (notice["delivery"], notice["threadId"], json.dumps(notice)))
+        return notice
+
+    def public_notice(self, notice, task, member, pos, idle, wakes):
+        events = []
+        for row in reversed(self.rows.values()):
+            if row["seq"] <= pos:
+                break
+            if (row["root"] == task["root"] and row["author"].lower() != member and row["text"].strip()):
+                events.append(row)
+        events.reverse()
+
+        def explicit(m):
+            if m["human"] or member not in m["mentions"]:
+                return False
+            return not self.db.execute("""
+                SELECT 1 FROM outbox WHERE msg=?
+                UNION ALL SELECT 1 FROM receipts WHERE msg=? AND member=?
+                UNION ALL SELECT 1 FROM teams WHERE plan=?
+            """, (m["id"], m["id"], member, m["id"])).fetchone()
+
+        # A human comment can inform a running session but never starts a new turn.
+        # Nor can automatically mirrored model output recursively wake the team.
+        if idle:
+            events = [] if wakes else [m for m in events if explicit(m)]
+        if not events:
+            self.db.execute("UPDATE cursors SET pos=? WHERE thread=?", (self.version, notice["threadId"]))
+            return
+        batch = events[:6]
+        notice.update(direct=not wakes and any(explicit(m) for m in batch), pos=batch[-1]["seq"],
+                      text="\n".join(f'@{m["author"]} ({m["id"]}): {m["text"][:2000]}' for m in batch))
 
     def acknowledge(self, req):
         entry = self.db.execute("SELECT body FROM inbox WHERE id=?", (req["delivery"],)).fetchone()
@@ -267,13 +335,18 @@ class Home:
         wake = req["status"] == "wake"
         self.db.execute("BEGIN")
         try:
-            self.db.execute("UPDATE cursors SET pos=?, batches=batches+1, wakes=wakes+? WHERE thread=?",
-                            (d["pos"], int(wake), d["threadId"]))
+            if d.get("review"):
+                self.db.execute("UPDATE teams SET reviewed=1 WHERE post=?", (d["review"],))
+            else:
+                self.db.execute("UPDATE cursors SET pos=?, batches=batches+1, wakes=wakes+? WHERE thread=?",
+                                (d["pos"], int(wake), d["threadId"]))
+            self.db.executemany("UPDATE directs SET notified=1 WHERE msg=?", [(m,) for m in d.get("dms", [])])
             self.db.execute("DELETE FROM inbox WHERE id=?", (d["delivery"],))
             if wake:
                 task = self.links[d["key"]]
                 worker = next(w for w in task["workers"] if w["threadId"] == d["threadId"])
-                self.save(dict(task, key="peer-" + d["delivery"], workers=[
+                self.save(dict(task, key="peer-" + d["delivery"], private=bool(d.get("dms")),
+                               assignment=task.get("assignment", task["key"]), workers=[
                     dict(worker, messageId=d["delivery"], ownerMessageId=d["delivery"], state="running", sent=[])]))
             self.db.execute("COMMIT")
         except Exception:
@@ -312,8 +385,21 @@ class Home:
         if op == "ack":
             return self.acknowledge(req)
         if op == "check":
-            return bool(self.db.execute("SELECT 1 FROM inbox JOIN cursors USING(thread) WHERE id=? AND NOT stopped",
-                                        (req["delivery"],)).fetchone())
+            pending = self.db.execute("SELECT body FROM inbox JOIN cursors USING(thread) WHERE id=? AND NOT stopped",
+                                      (req["delivery"],)).fetchone()
+            if not pending:
+                return False
+            notice = json.loads(pending[0])
+            if notice["name"] not in self.roster:
+                return False
+            # A worker might have checked the CLI while a steer was waiting on
+            # tool approval. Avoid spending a follow-up turn on already read DMs.
+            if notice.get("dms") and all(self.db.execute(
+                    "SELECT 1 FROM receipts WHERE msg=? AND member=?",
+                    (msg, notice["name"].lower())).fetchone() for msg in notice["dms"]):
+                self.db.execute("DELETE FROM inbox WHERE id=?", (req["delivery"],))
+                return False
+            return True
         if op == "stop":
             for thread, (task, worker) in self.latest().items():
                 if task["root"] != req.get("root", task["root"]) or thread != req.get("threadId", thread):
@@ -331,6 +417,10 @@ class Home:
                 workers = req["workers"]
                 if any(w["name"] not in self.roster for w in workers):
                     raise ValueError("Unavailable agent")
+                lead = req.get("lead")
+                if lead and (len(workers) < 2 or lead not in [w["name"] for w in workers] or
+                             len({w["name"] for w in workers}) != len(workers)):
+                    raise ValueError("Invalid team lead")
                 parent = req.get("parent") or root
                 self.collect()
                 if parent and self.roots.get(parent) != root:
@@ -340,8 +430,14 @@ class Home:
                         "at": post["at"], "key": req["key"]}
                 self.db.execute("BEGIN")
                 try:
+                    if lead:
+                        task["lead"] = lead
+                        self.db.execute("INSERT INTO teams(post,lead) VALUES (?,?)", (post["id"], lead.lower()))
                     self.save(task)
                     for w in workers:
+                        # Keep separate assignments for the same pair working in different Home topics.
+                        self.db.execute("INSERT OR REPLACE INTO seats VALUES (?,?,?,?)",
+                                        (w["threadId"], post["root"], post["id"], w["name"].lower()))
                         self.db.execute("DELETE FROM inbox WHERE thread=?", (w["threadId"],))
                         self.db.execute("INSERT OR REPLACE INTO cursors(thread,pos) VALUES (?,?)",
                                         (w["threadId"], post["seq"]))
@@ -357,7 +453,7 @@ class Home:
         worker = next(w for w in task["workers"] if w["messageId"] == req["messageId"])
         if op == "update":
             sent = worker.setdefault("sent", [])
-            if req["source"] not in sent and req["text"].strip():
+            if not task.get("private") and req["source"] not in sent and req["text"].strip():
                 self.publish("model/" + req["source"], worker["name"].lower(), req["text"],
                              task["root"], int(task["id"].split(":")[1]))
                 sent.append(req["source"])
@@ -367,6 +463,19 @@ class Home:
                     worker["ownerMessageId"] = req["ownerMessageId"]
                     self.db.execute("DELETE FROM inbox WHERE thread=?", (worker["threadId"],))
                 worker["state"] = req["state"]
+                # A steered task shares its original provider run. Completion
+                # of that run is the only terminal event T3 will send.
+                if req["state"] == "steered":
+                    owner = next((w for t in reversed(self.links.values()) for w in t["workers"]
+                                  if w["messageId"] == worker["ownerMessageId"]
+                                  and w["threadId"] == worker["threadId"]), None)
+                    if owner and owner.get("state") in TERMINAL:
+                        worker["state"] = owner["state"]
+                elif req["state"] in TERMINAL:
+                    current, peer = self.latest()[worker["threadId"]]
+                    if peer.get("ownerMessageId") == worker["messageId"] and current is not task:
+                        peer["state"] = req["state"]
+                        self.save(current)
         self.save(task)
         return True
 
@@ -389,16 +498,93 @@ class HomeClient(Client):
         return result
 
 
-def main():
-    os.umask(0o077)
-    if sys.argv[1:3] == ["cli", "home"] and len(sys.argv) == 4:
-        from swarmchat.cli import clean
-        rows = HomeClient().read(thread=sys.argv[3])["messages"]
-        if not rows:
-            print("No new messages. Use read --thread for full history.")
+def room_command(args):
+    """Task-aware wrappers. SwarmChat owns every message, including private bodies.
+    The local journal only maps its IDs to a Home assignment and T3 recipient.
+    """
+    from swarmchat.cli import clean
+    from swarmchat.client import ClientError
+    directory = Path(os.environ["SWARMCHAT_CONFIG_DIR"])
+    member = directory.name
+    client = HomeClient()
+    db = sqlite3.connect(directory.parent / "board.sqlite")
+    action, post, *rest = args
+    try:
+        if action != "home":
+            deadline = time.monotonic() + 120
+            while True:
+                seats = dict(db.execute("""
+                    SELECT member,root FROM seats JOIN cursors USING(thread) WHERE post=? AND NOT stopped
+                """, (post,)))
+                team = db.execute("SELECT lead,plan FROM teams WHERE post=?", (post,)).fetchone()
+                if not team or member not in seats:
+                    raise ValueError("This assignment is unavailable or stopped.")
+                lead, plan = team
+                if action != "brief" or plan:
+                    break
+                if lead not in seats or time.monotonic() >= deadline:
+                    raise ValueError("No lead plan. Stop and report the blocker on Home.")
+                time.sleep(0.5)
+            if action == "plan":
+                if member != lead or not rest[0].strip():
+                    raise ValueError("Only the lead can post a non-empty plan.")
+                if not plan:
+                    result = client.send(chat="#home", text=PLAN + rest[0], reply_to=post)
+                    plan = result["message"]["id"]
+                    with db:
+                        db.execute("UPDATE teams SET plan=? WHERE post=?", (plan, post))
+                print("Team plan on Home:", plan)
+                return 0
+            if action == "dm":
+                recipient, text = rest
+                recipient = recipient.removeprefix("@").lower()
+                if recipient == member or recipient not in seats:
+                    raise ValueError("Address a different participant in this assignment.")
+                result = client.send(chat=recipient, text=text)
+                msg = result["message"]["id"]
+                with db:
+                    db.execute("INSERT INTO directs(msg,post,sender,recipient) VALUES (?,?,?,?)",
+                               (msg, post, member, recipient))
+                print("Sent", msg, "to", recipient)
+                return 0
+            # Always include the original request and plan on a retry. A prior
+            # read by this agent, e.g. in the same thread, must not hide them.
+            root = seats[member]
+        else:
+            root = post
+        rows = client.read(thread=root)["messages"]
+        if action == "brief" and not any(
+                m["id"] == plan and m["from"] == lead and m.get("reply_to") == post
+                and m["text"].startswith(PLAN) for m in rows):
+            raise ValueError("Cannot verify the lead's plan on Home. Do not edit.")
         for row in rows:
             print(row["id"], "@" + clean(row["from_name"]), clean(row["text"]), flush=True)
+        unread = list(db.execute("""
+            SELECT d.msg FROM directs d JOIN seats s ON s.post=d.post AND s.member=d.recipient
+            WHERE s.root=? AND s.member=?
+            AND NOT EXISTS (SELECT 1 FROM receipts r WHERE r.member=s.member AND r.msg=d.msg)
+            ORDER BY d.rowid
+        """, (root, member)))
+        for (msg,) in unread:
+            for row in client.read(id=msg)["messages"]:
+                print("DM", msg, "@" + clean(row["from_name"]), clean(row["text"]), flush=True)
+        if not rows and not unread:
+            print("No new messages. Use read --thread for full history.")
         return 0
+    except (ValueError, ClientError) as exc:
+        print(clean(str(exc)), file=sys.stderr)
+        return 1
+    finally:
+        db.close()
+        client.close()
+
+
+def main():
+    os.umask(0o077)
+    if sys.argv[1:2] == ["cli"] and len(sys.argv) >= 3 and sys.argv[2] in ("home", "plan", "brief", "dm"):
+        if len(sys.argv) != {"home": 4, "plan": 5, "brief": 4, "dm": 6}[sys.argv[2]]:
+            sys.exit("Usage: home ROOT | plan POST TEXT | brief POST | dm POST NAME TEXT")
+        return room_command(sys.argv[2:])
     if sys.argv[1:] and sys.argv[1] == "cli":
         from swarmchat import cli
         cli.Client = HomeClient

@@ -52,6 +52,106 @@ def check_integration():
         print("PASS isolated branches, clean preview, dirty refusal, apply, undo and conflict")
 
 
+def check_team():
+    # Separate sessions on two simultaneous objectives with the very same people.
+    def jobs(suffix):
+        return [dict(w, threadId=w["name"]+suffix, messageId=w["messageId"]+suffix,
+                     state="running") for w in workers]
+    project = "team"
+    def board(op, **inputs):
+        return call(op, repo=project, **inputs)
+    team = board("post", key="team", text="Implement search", workers=jobs("-1"), lead="Pixel")
+    post = team["id"]
+    def cli(name, *args, reject=False):
+        path = (Path(home) / "Library/Application Support/Relay/SwarmChat"
+                / team["folder"] / name.lower() / "swarmchat")
+        result = subprocess.run([str(path), *args], env=env, text=True, capture_output=True, timeout=15)
+        assert (result.returncode != 0) == reject, result.stderr
+        return result.stdout
+    def finish(name, key="team", message=None):
+        board("state", key=key, messageId=message or "message-"+name+"-1", state="completed")
+    def drain():
+        for d in board("inbox"):
+            board("ack", delivery=d["delivery"], status="sent")
+    if round_number == 1:
+        assert board("read")["tasks"][0]["lead"] == "Pixel"
+        other = board("post", key="other", text="Other", workers=jobs("-2"), lead="Rowan")
+        cli("Maya", "plan", post, "Fake plan", reject=True)
+        cli("Pixel", "plan", post, "Maya owns UI, Rowan tests")
+        assert "Maya owns UI" in cli("Rowan", "brief", post)
+        assert "Implement search" in cli("Rowan", "brief", post)
+        assert "Maya owns UI" in board("read")["messages"][-1]["text"]
+        assert not any(d["threadId"].endswith("-2") for d in board("inbox"))
+        drain()
+        cli("Maya", "dm", post, "Maya", "Self", reject=True)
+        cli("Maya", "dm", post, "Unknown", "Test", reject=True)
+        cli("Maya", "dm", post, "@Rowan", "private detail 93")
+        mail, = board("inbox")
+        assert mail["threadId"] == "Rowan-1" and mail["direct"] and "Maya" in mail["text"]
+        assert "private detail" not in json.dumps(mail)
+        assert "private detail" not in json.dumps(board("read"))
+        assert "private detail" not in cli("Rowan", "home", other["root"])
+        assert "private detail" not in cli("Pixel", "home", team["root"])
+        return mail
+    mail, = board("inbox")
+    assert mail == pending_dm
+    assert "private detail 93" in cli("Rowan", "home", team["root"])
+    assert "private detail 93" not in cli("Rowan", "home", team["root"])
+    assert "private detail 93" in cli("Rowan", "read", "maya", "--last", "1")
+    board("ack", delivery=mail["delivery"], status="sent")
+    assert not board("inbox")
+    cli("Maya", "dm", post, "Rowan", "Already read")
+    pending, = board("inbox")
+    assert "Already read" in cli("Rowan", "home", team["root"])
+    assert not board("check", delivery=pending["delivery"])
+    assert not board("inbox")
+    finish("Maya")
+    cli("Rowan", "dm", post, "maya", "Tested")
+    back, = board("inbox")
+    assert back["threadId"] == "Maya-1" and back["direct"]
+    board("ack", delivery=back["delivery"], status="wake")
+    key = "peer-" + back["delivery"]
+    board("update", key=key, messageId=back["delivery"], source="reply", text="should stay private")
+    assert "should stay private" not in json.dumps(board("read"))
+    finish("Maya", key, back["delivery"])
+    cli("Rowan", "dm", post, "Maya", "No wake loop")
+    assert not board("inbox")
+    assert "No wake loop" in cli("Maya", "home", team["root"])
+    cli("Rowan", "dm", post, "Pixel", "Ready")
+    assert "Ready" in cli("Pixel", "home", team["root"])
+    assert not board("inbox")
+    finish("Pixel")
+    for n in members[1:]:
+        if n not in ("Maya", "Pixel"):
+            assert not board("inbox")
+            finish(n)
+    final, = board("inbox")
+    assert final["threadId"] == "Pixel-1" and final["direct"] and "review" in final["text"]
+    board("ack", delivery=final["delivery"], status="wake")
+    finish("Pixel", "peer-"+final["delivery"], final["delivery"])
+    assert not board("inbox")
+    board("stop", root=team["root"])
+    cli("Maya", "dm", post, "Rowan", "Stopped", reject=True)
+    assert not board("inbox")
+    # A new task may steer an existing provider run instead of creating one.
+    pair = jobs("-2")[:2]
+    for w in pair:
+        w["messageId"] += "-steer"
+    follow = board("post", key="follow", root=board("read")["tasks"][1]["root"],
+                   text="Check results", workers=pair, lead="Rowan")
+    for w, owner in zip(pair, jobs("-2")):
+        board("state", key="follow", messageId=w["messageId"], state="steered", ownerMessageId=owner["messageId"])
+    cli("Rowan", "plan", follow["id"], "Maya verifies the result")
+    drain()
+    for owner in jobs("-2")[:2]:
+        board("state", key="other", messageId=owner["messageId"], state="completed")
+    review, = [d for d in board("inbox") if d.get("review")]
+    assert review["messageId"] == "message-Rowan-2"
+    board("stop")
+    assert not board("check", delivery=review["delivery"])
+    print("PASS lead plan, scoped native worker DMs, restart, stop, bounded wakes and one lead review")
+
+
 with tempfile.TemporaryDirectory() as home:
     env = dict(os.environ, HOME=home)
     for round_number in (1, 2):
@@ -74,6 +174,7 @@ with tempfile.TemporaryDirectory() as home:
                 path = (Path(home) / "Library/Application Support/Relay/SwarmChat"
                         / topic["folder"] / name.lower() / "swarmchat")
                 return subprocess.check_output([str(path), *args], env=env, text=True)
+            pending_dm = check_team()
             for member in members:
                 if round_number==1:
                     assert "Test case" in chat(member, "home", topic["root"])

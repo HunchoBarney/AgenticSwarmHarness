@@ -18,6 +18,7 @@ const Profile = Schema.Struct({
 export type Profile = typeof Profile.Type;
 const Preferences = Schema.Struct({
   profiles: Schema.Array(Profile),
+  lead: Schema.optional(Schema.String),
   notes: Schema.String,
   shareNotes: Schema.Boolean,
   recall: Schema.optional(Schema.Boolean),
@@ -44,6 +45,7 @@ function resolveTeam(data: typeof Preferences.Type) {
   return {
     member: (thread: EnvironmentThreadShell) => assignedAgent(thread.title, [...roster, assistant]),
     roster,
+    lead: data.lead,
     // Keep paused profiles and old Assistant threads identifiable in history.
     history: [...roster, assistant] as readonly RelayAgent[],
     agents: roster.filter((p) => !p.paused),
@@ -61,9 +63,11 @@ export function useTeam(repo: string) {
   return {
     ...resolveTeam(data),
     data,
-    update(profile: Profile) {
+    update(profile: Profile, lead: boolean) {
       save((old) => ({
         ...old,
+        lead:
+          lead && !profile.paused ? profile.name : old.lead === profile.name ? undefined : old.lead,
         profiles: [...old.profiles.filter((p) => p.name !== profile.name), profile],
       }));
     },

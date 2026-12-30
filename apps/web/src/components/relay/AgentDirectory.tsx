@@ -34,6 +34,7 @@ function ProfileEditor({
   const [name, setName] = useState(profile?.name ?? "");
   const [instructions, setInstructions] = useState(profile?.instructions ?? "");
   const [paused, setPaused] = useState(profile?.paused ?? false);
+  const [lead, setLead] = useState(!!profile && team.lead === profile.name);
   const handle = name.trim().toLowerCase();
   const invalid = !/^[a-z][a-z0-9_]{0,23}$/.test(handle);
   const used =
@@ -51,7 +52,7 @@ function ProfileEditor({
           onSubmit={(e) => {
             e.preventDefault();
             if (used || invalid) return;
-            team.update({ name: name.trim(), instructions: instructions.trim(), paused });
+            team.update({ name: name.trim(), instructions: instructions.trim(), paused }, lead);
             close();
           }}
         >
@@ -99,6 +100,10 @@ function ProfileEditor({
               <Label className="flex items-center justify-between">
                 <T>Available on Home</T>
                 <Switch checked={!paused} onCheckedChange={(enabled) => setPaused(!enabled)} />
+              </Label>
+              <Label className="flex items-center justify-between">
+                <T>Preferred team lead</T>
+                <Switch disabled={paused} checked={!paused && lead} onCheckedChange={setLead} />
               </Label>
             </div>
           </DialogPanel>
@@ -167,6 +172,11 @@ export function AgentDirectory({
               <span className="flex min-w-0 flex-1 flex-col gap-1">
                 <span className="flex flex-wrap items-center gap-2">
                   <strong>{agent.name}</strong>
+                  {team.lead === agent.name && (
+                    <span className="text-xs text-muted-foreground">
+                      <T>Preferred team lead</T>
+                    </span>
+                  )}
                   <span className={styles["agent-status"]} data-status={status}>
                     {agent.paused ? gt`Paused` : labels[status]}
                   </span>

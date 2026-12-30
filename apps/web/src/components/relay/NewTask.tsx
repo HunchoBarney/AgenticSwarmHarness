@@ -8,6 +8,7 @@ import { GitBranch, Paperclip, X, ListChecks, Wrench, Blocks } from "lucide-reac
 import {
   type RelayAgent,
   availablePeers,
+  boardLead,
   soloTurn,
   type RelayCheckout,
   openDiscussion,
@@ -128,6 +129,10 @@ export function NewTask({
   const unknown = !solo && !comment && unknownAddress(prompt, team.roster);
   const addressed = relayMentions(prompt, team.agents);
   const count = addressed.length || team.agents.length;
+  const lead = boardLead(
+    addressed.length ? addressed : team.agents.map((agent) => agent.name),
+    team.lead,
+  );
   const separate =
     !solo &&
     hasBoard() &&
@@ -557,6 +562,7 @@ export function NewTask({
                       : addressed.length
                         ? addressed.join(", ")
                         : gt`${{ count }} agents`}
+                    {!unknown && lead && <> · {gt`${{ name: lead }} leads`}</>}
                   </span>
                 )}
                 {online && tools.permissions}

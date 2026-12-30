@@ -11,6 +11,7 @@ import {
   relayAgents,
   relayPost,
   boardRecipients,
+  boardLead,
   soloTurn,
   taskTitle,
   relayMentions,
@@ -349,6 +350,26 @@ it("wakes agents with a SwarmChat reference and requires a fresh read of the pub
   expect(prompt).not.toContain("This is a private test sentence");
   expect(prompt).not.toContain("stale copy");
   expect(readTask(prompt).request).toBe("SwarmChat #home · abcd:3");
+});
+
+it("gives one invited agent the plan and workers a shared briefing with direct peer access", () => {
+  const invited = ["Rowan", "Maya", "Pixel"];
+  const board = { root: "abcd:1", id: "abcd:3", command: "swarmchat", invited, lead: "Maya" };
+  const prompt = (speaker: string, address = board) =>
+    taskPrompt({ speaker, open: true, queue: [], remaining: 0 }, "Work", "", undefined, address);
+  expect(boardLead(invited, "Maya")).toBe("Maya");
+  expect(boardLead(invited, "Ethan")).toBe("Rowan");
+  expect(boardLead(["Pixel"], "Pixel")).toBeUndefined();
+  expect(prompt("Maya")).toContain("swarmchat plan abcd:3");
+  expect(prompt("Maya")).not.toContain("swarmchat brief");
+  expect(prompt("Rowan")).toContain("swarmchat brief abcd:3");
+  expect(prompt("Rowan")).not.toContain("swarmchat plan");
+  expect(prompt("Pixel")).toContain("swarmchat dm abcd:3");
+  expect(prompt("Pixel")).toContain("swarmchat home abcd:1");
+  const solo = prompt("Pixel", { ...board, invited: ["Pixel"] });
+  expect(solo).not.toContain("swarmchat dm");
+  expect(solo).not.toContain("swarmchat brief");
+  expect(solo).not.toContain("swarmchat plan");
 });
 
 it("never broadcasts an unresolved address, and accepts slash-separated people", () => {

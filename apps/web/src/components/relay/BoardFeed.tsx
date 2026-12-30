@@ -155,12 +155,20 @@ function Topic({
   project,
   threads,
   workers,
+  lead,
+  directCount,
   messages,
   open,
   changes,
   saved,
   toggle,
-}: Omit<Base, "data"> & Actions & { workers: readonly Worker[]; messages: Message[] }) {
+}: Omit<Base, "data"> &
+  Actions & {
+    workers: readonly Worker[];
+    lead: string | undefined;
+    directCount: number;
+    messages: Message[];
+  }) {
   const gt = useGT();
   const labels = useRelayLabels();
   const interrupt = useInterrupt();
@@ -242,6 +250,11 @@ function Topic({
                         <LoaderCircle size={12} className="animate-spin text-primary" />
                       )}
                       <span className="truncate">{name}</span>
+                      {name === lead && (
+                        <span className="text-primary">
+                          <T>Lead</T>
+                        </span>
+                      )}
                       <span
                         className={
                           state === "failed" || state === "needs-you"
@@ -295,6 +308,9 @@ function Topic({
                   </div>
                 );
               })}
+              {directCount > 0 && (
+                <span className="inline-flex items-center text-xs text-muted-foreground">{gt`Agent DMs · ${{ count: directCount }}`}</span>
+              )}
             </div>
           )}
         </div>
@@ -390,8 +406,12 @@ export function BoardFeed({
     groups.delete(m.root);
     groups.set(m.root, rows);
   }
+  const leads = new Map<string, string>();
+  const directs = new Map<string, number>();
   const peers = new Map<string, Map<string, Worker>>();
   for (const task of data.tasks) {
+    if (task.lead && !task.key.startsWith("peer-")) leads.set(task.root, task.lead);
+    if (task.directCount) directs.set(task.root, (directs.get(task.root) ?? 0) + task.directCount);
     const entries = peers.get(task.root) ?? new Map<string, Worker>();
     for (const w of task.workers) entries.set(w.name, w);
     peers.set(task.root, entries);
@@ -418,7 +438,16 @@ export function BoardFeed({
             !messages.some((m) => (m.author + " " + m.text).toLowerCase().includes(query))
           )
             return null;
-          return <Topic key={root} {...props} messages={messages} workers={workers} />;
+          return (
+            <Topic
+              key={root}
+              {...props}
+              messages={messages}
+              workers={workers}
+              lead={leads.get(root)}
+              directCount={directs.get(root) ?? 0}
+            />
+          );
         })}
     </>
   );
