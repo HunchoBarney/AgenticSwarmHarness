@@ -12,7 +12,7 @@ export function RelayLogo() {
 
 export function Avatar({ agent, size = 34 }: { agent: RelayAgent; size?: number }) {
   const { color, handle } = agent;
-  const wide = handle === "backend";
+  const wide = handle === "atlas" || handle === "ethan";
   return (
     <svg
       className={styles["relay-avatar"]}
@@ -27,7 +27,7 @@ export function Avatar({ agent, size = 34 }: { agent: RelayAgent; size?: number 
         <path d="M9 32v-5h3v-3h8v3h3v5zM6 22H3v-7h3v-3h2v-2h2V9h12v1h2v2h2v3h3v7h-3v2h-3v2H9v-2H6z" />
         {wide ? (
           <path d="M14 3h4v4h-1v3h-2V7h-1z" />
-        ) : handle === "testing" ? (
+        ) : handle === "scout" || handle === "nora" ? (
           <path d="M7 12V7h2v2h2v2h10V9h2V7h2v5z" />
         ) : (
           <path d="M17 9h2V7h2V5h-1V2h4v4h-1v3h-2v2h-4z" />
@@ -51,7 +51,7 @@ export function Avatar({ agent, size = 34 }: { agent: RelayAgent; size?: number 
       <path
         fill={color}
         d={
-          handle === "design"
+          handle === "ember" || handle === "maya"
             ? "M12 18h3v2h-3zm6 0h3v2h-3z"
             : wide
               ? "M11 17h3v4h-3zm7 0h3v4h-3z"

@@ -37,6 +37,7 @@ final class Relay: NSObject, NSApplicationDelegate, NSWindowDelegate, WKNavigati
         window.center()
         if !smoke { window.setFrameAutosaveName("Relay") }
         let config = WKWebViewConfiguration()
+        config.applicationNameForUserAgent = "RelayMac/1.0"
         if smoke { config.websiteDataStore = .nonPersistent() }
         page = WKWebView(frame: .zero, configuration: config)
         page.navigationDelegate = self
@@ -204,6 +205,16 @@ final class Relay: NSObject, NSApplicationDelegate, NSWindowDelegate, WKNavigati
     func webView(_ webView: WKWebView, decidePolicyFor action: WKNavigationAction,
                  decisionHandler: @escaping (WKNavigationActionPolicy) -> Void) {
         guard let url = action.request.url else { decisionHandler(.cancel); return }
+        // Only a click in our own top-level UI can open this bundled, fixed login action.
+        // The renderer never supplies command arguments or receives a device code.
+        if url.absoluteString == "relay-mac:github-sign-in" {
+            decisionHandler(.cancel)
+            guard !smoke, action.navigationType == .linkActivated, action.sourceFrame.isMainFrame,
+                  let source = action.sourceFrame.request.url, local(source),
+                  let login = Bundle.main.url(forResource: "GitHub", withExtension: "command") else { return }
+            NSWorkspace.shared.open(login)
+            return
+        }
         if action.targetFrame?.isMainFrame == false || local(url) {
             if action.targetFrame == nil { webView.load(action.request); decisionHandler(.cancel) }
             else { decisionHandler(.allow) }

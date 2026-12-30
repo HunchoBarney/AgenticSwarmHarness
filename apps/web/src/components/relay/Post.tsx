@@ -13,14 +13,20 @@ import {
   X,
 } from "lucide-react";
 import { scopeThreadRef } from "@t3tools/client-runtime/environment";
-import type { EnvironmentThreadShell } from "@t3tools/client-runtime/state/shell";
+import type {
+  EnvironmentProject,
+  EnvironmentThreadShell,
+} from "@t3tools/client-runtime/state/shell";
 import {
   activityTime,
   assignedAgent,
   assistant,
   feedStatus,
   relayPost,
-  taskPrompt,
+  relayMentions,
+  openDiscussion,
+  appendUpdate,
+  readTask,
 } from "@t3tools/client-runtime/relay-feed";
 import { squashAtomCommandFailure } from "@t3tools/client-runtime/state/runtime";
 import { derivePendingThreadRequests } from "@t3tools/client-runtime/state/thread-requests";
@@ -32,11 +38,16 @@ import { useAssetUrlState } from "../../assets/assetUrls";
 import { newMessageId } from "../../lib/utils";
 import { PullRequestGlyph } from "../pullRequest/pullRequestIcons";
 import { RelativeTime } from "../RelativeTime";
+import { Button } from "../ui/button";
+import { ReplyTools, useComposerChoices } from "./ComposerTools";
+import { MentionInput } from "./MentionInput";
+import { stopDiscussion, useStartDiscussion, useDiscussions } from "./DiscussionHost";
 import { useRelayLabels, Avatar } from "./Identity";
 
 type CardProps = {
   thread: EnvironmentThreadShell;
   project: string;
+  repository: EnvironmentProject | undefined;
   bookmarked: boolean;
   conversation: boolean;
   toggleBookmark: () => void;
@@ -51,6 +62,7 @@ export function Post(props: CardProps) {
   const [visible, setVisible] = useState(false);
   const [writing, setWriting] = useState(props.conversation);
   const [draft, setDraft] = useState("");
+  const [choices, change] = useComposerChoices();
   const [notice, setNotice] = useState("");
   const [error, setError] = useState("");
   const [pending, setPending] = useState(false);
@@ -122,14 +134,32 @@ export function Post(props: CardProps) {
         (m) => m.role !== "system" && m.text.trim() && m.id !== post?.revision,
       )
     : null;
-  const prefix = agent ? taskPrompt(agent, "") : "";
+  const startPeer = useStartDiscussion();
+  const exchange = useDiscussions().find(
+    (d) =>
+      d.environmentId === environmentId &&
+      d.projectId === thread.projectId &&
+      (d.threadId === threadId || d.previous.some((p) => p.threadId === threadId)),
+  );
+  const original = projection?.messages.find((m) => m.role === "user" && !m.senderThreadId);
+  const shared = original && agent ? readTask(original.text) : null;
+  const allowMentions = !simple && !props.conversation;
+  const addressed = allowMentions ? relayMentions(draft) : [];
+  const peerReply = addressed.some((recipient) => recipient !== agent?.name);
+  const waitForPeers = peerReply && (!!exchange || working);
   const link = { to: "/$environmentId/$threadId", params: { environmentId, threadId } } as const;
   async function send(value: string) {
     if (busy.current || !online || review || !value.trim()) return;
+    if (waitForPeers) {
+      setError(gt`Wait for the current turn to finish before inviting another agent.`);
+      return;
+    }
     busy.current = true;
     setPending(true);
     setError("");
     setNotice("");
+    const runtimeMode = choices.mode ?? thread.runtimeMode;
+    const modelSelection = choices.model ?? thread.modelSelection;
     try {
       const result =
         simple && activeInput && question
@@ -141,21 +171,32 @@ export function Post(props: CardProps) {
                 answers: { [question.id]: value },
               },
             })
-          : await start({
-              environmentId,
-              input: {
-                threadId,
-                runtimeMode: thread.runtimeMode,
-                interactionMode: thread.interactionMode,
-                message: {
-                  messageId: newMessageId(),
-                  role: "user",
-                  text: value.trim(),
-                  attachments: [],
+          : peerReply
+            ? await startPeer({
+                environmentId,
+                room: openDiscussion(value, []),
+                resume: addressed[0] === agent?.name ? threadId : undefined,
+                request: value,
+                checkout: { ...thread, runtimeMode, modelSelection },
+                context: appendUpdate(shared?.request ?? title, name, post?.text ?? ""),
+                attachments: original?.attachments ?? [],
+              })
+            : await start({
+                environmentId,
+                input: {
+                  threadId,
+                  runtimeMode,
+                  ...(choices.model ? { modelSelection } : {}),
+                  interactionMode: thread.interactionMode,
+                  message: {
+                    messageId: newMessageId(),
+                    role: "user",
+                    text: value.trim(),
+                    attachments: [],
+                  },
+                  dispatchMode: working ? "queue" : "auto",
                 },
-                dispatchMode: working ? "queue" : "auto",
-              },
-            });
+              });
       if (result._tag === "Failure") {
         const cause = squashAtomCommandFailure(result);
         setError(
@@ -163,6 +204,7 @@ export function Post(props: CardProps) {
         );
       } else {
         setDraft("");
+        change({});
         setWriting(props.conversation);
         setNotice(simple ? gt`Answer sent` : working ? gt`Follow-up queued` : gt`Reply sent`);
       }
@@ -218,10 +260,17 @@ export function Post(props: CardProps) {
               {title}
             </button>
           )}
+          {shared?.context && (
+            <details className={styles["prior-posts"]}>
+              <summary>
+                <T>Earlier posts</T>
+              </summary>
+              <div>{shared.context}</div>
+            </details>
+          )}
           {history?.map((m) => {
             const own = m.role === "user" && !m.senderThreadId;
-            const text =
-              own && prefix && m.text.startsWith(prefix) ? m.text.slice(prefix.length) : m.text;
+            const text = own && agent ? readTask(m.text).request : m.text;
             if (
               (own && text === title) ||
               (post?.followUp && m === history.at(-1) && text === post.followUp)
@@ -324,14 +373,15 @@ export function Post(props: CardProps) {
               void send(draft);
             }}
           >
-            <textarea
+            <MentionInput
+              mentions={allowMentions}
               rows={1}
               ref={input}
               value={draft}
               placeholder={gt`Reply to ${{ name }}…`}
               aria-label={gt`Reply to ${{ name }}`}
               disabled={pending}
-              onChange={(e) => setDraft(e.target.value)}
+              onValue={setDraft}
               onKeyDown={(e) => {
                 if (e.key === "Escape") setWriting(false);
                 if (e.key === "Enter" && !e.shiftKey && !e.nativeEvent.isComposing) {
@@ -340,13 +390,30 @@ export function Post(props: CardProps) {
                 }
               }}
             />
-            <button
-              aria-description={working ? gt`Queue follow-up` : undefined}
-              aria-label={gt`Send reply`}
-              disabled={pending || !draft.trim()}
-            >
-              <Send size={19} />
-            </button>
+            <div className="flex items-center justify-between gap-2">
+              {!simple && (
+                <ReplyTools
+                  project={props.repository}
+                  thread={thread}
+                  choices={choices}
+                  change={change}
+                  prompt={draft}
+                  edit={setDraft}
+                  busy={pending}
+                />
+              )}
+              <Button
+                type="submit"
+                size="icon-sm"
+                variant="ghost"
+                className="ms-auto"
+                aria-description={working ? gt`Queue follow-up` : undefined}
+                aria-label={gt`Send reply`}
+                disabled={pending || !draft.trim()}
+              >
+                <Send size={16} />
+              </Button>
+            </div>
           </form>
         )}
         {error && (
@@ -367,6 +434,14 @@ export function Post(props: CardProps) {
             <a href={pr.url} target="_blank" rel="noreferrer">
               <PullRequestGlyph.pullRequest size={13} /> {gt`PR #${{ number: pr.number }}`}
             </a>
+          )}
+          {exchange && (
+            <button
+              className={styles["relay-text-button"]}
+              onClick={() => stopDiscussion(exchange.messageId)}
+            >
+              <T>Stop handoffs</T>
+            </button>
           )}
           <span className={styles["post-model"]}>
             {thread.runtime?.providerName ?? thread.providerInstanceId}

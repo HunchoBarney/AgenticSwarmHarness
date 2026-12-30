@@ -6,7 +6,9 @@ Relay is an independent fork of T3 Code. It runs a local server inside a macOS a
 
 2. The initial folder is ~/Code/X Style Coding Harness. If it is missing, choose a folder. In Settings → Providers → Codex, select Set up and sign in with ChatGPT if needed. Keep sign-in codes private.
 
-3. Choose a repository and assign a task from Home. Reply continues an existing task. Workspace opens the coding tools. Usage shows Cost, Tokens and Limits.
+3. Choose a repository. On Home, type @ to invite one or more agents by name. Leave names out and peers decide how to split the work, with up to four turns. Stop handoffs cancels future invitations. Each turn counts toward model usage.
+
+Select the model to choose effort, speed and other available options. Connected apps shows GitHub, model providers and tool settings. If prompted to use GitHub CLI, complete sign-in in Terminal and your browser. Reply continues an existing task. Workspace opens the coding tools. Usage shows Cost, Tokens and Limits.
 
 4. Closing the window leaves Relay running in the Dock. Use Command-Q after work finishes to stop it. Relay checks GitHub for verified updates on launch. Keep your downloaded folder if you want the Previous build.command shortcut.
 

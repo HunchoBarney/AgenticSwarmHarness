@@ -7,6 +7,7 @@ import {
   ArrowLeft,
   Bell,
   Bookmark,
+  Blocks,
   ChartNoAxesColumn,
   Check,
   ChevronDown,
@@ -56,6 +57,7 @@ import { WorkspacePageHeader } from "../WorkspacePageHeader";
 import { Button } from "../ui/button";
 import { ProjectFavicon } from "../ProjectFavicon";
 import { useRelayLabels, Avatar } from "./Identity";
+import { ConnectedApps } from "./ConnectedApps";
 import { NewTask } from "./NewTask";
 import { projectKey, selectRelayProject, useRelayProjectKey } from "./project";
 import { Post } from "./Post";
@@ -86,13 +88,16 @@ export function RelayHome() {
   const all = useQuietThreadShells();
   const loaded = useAllEnvironmentShellsBootstrapped();
   const selectedKey = useRelayProjectKey();
+  const primary = usePrimaryEnvironment();
+  const [apps, showApps] = useState(false);
   const current = pickHomeProject({
     projects,
     threads: all,
-    primary: usePrimaryEnvironment(),
+    primary,
     connectedEnvironmentIds: online,
     selectedKey,
   });
+  const machine = current?.environmentId ?? primary?.environmentId;
   const repo = current ? projectKey(current) : "";
   const [view, setView] = useState<View>("Home");
   const [agentName, setAgentName] = useState("");
@@ -134,7 +139,6 @@ export function RelayHome() {
               .toLowerCase()
               .includes(search)),
       );
-  const chosen = relayAgents.find((a) => a.name === agentName) ?? relayAgents[0];
   function show(next: View, name = "") {
     setView(next);
     setAgentName(name);
@@ -176,7 +180,7 @@ export function RelayHome() {
         {full && (
           <Button
             onClick={() => setComposer(agent)}
-            aria-label={gt`Assign to ${{ name: agent.name }}`}
+            aria-label={gt`Mention ${{ name: agent.name }}`}
             size="icon-sm"
             variant="ghost"
           >
@@ -234,6 +238,16 @@ export function RelayHome() {
               <SidebarMenuButton render={<Link to="/usage" />}>
                 <ChartNoAxesColumn />
                 <T>Usage</T>
+              </SidebarMenuButton>
+              <SidebarMenuButton
+                onClick={() => {
+                  showApps(true);
+                  setOpenMobile(false);
+                }}
+                disabled={!machine}
+              >
+                <Blocks />
+                <T>Connected apps</T>
               </SidebarMenuButton>
               <SidebarMenuButton render={<Link to="/settings/providers" />}>
                 <Settings />
@@ -318,7 +332,6 @@ export function RelayHome() {
                     <NewTask
                       inline
                       key={repo}
-                      initialAgent={chosen}
                       initialProject={repo}
                       projects={projects}
                       assigned={assigned}
@@ -376,6 +389,7 @@ export function RelayHome() {
                         <Post
                           key={key}
                           thread={t}
+                          repository={current ?? undefined}
                           project={current?.title ?? gt`Workspace`}
                           filter={toggleAgent}
                           conversation={Boolean(activeChat)}
@@ -456,6 +470,13 @@ export function RelayHome() {
               </section>
             </aside>
           </div>
+          {apps && machine && (
+            <ConnectedApps
+              environmentId={machine}
+              project={current ?? undefined}
+              close={() => showApps(false)}
+            />
+          )}
           {composer && (
             <NewTask
               initialAgent={composer}

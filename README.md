@@ -8,10 +8,21 @@ A local feed for your coding agents. Assign a task, inspect the change and reply
 
 1. On an Apple silicon Mac with macOS 14 or later, unzip the download and drag **Relay.app** into Applications. If you previously ran Relay in Terminal, let your work finish and press Control-C there once before switching. Open **Relay** from Applications or your Dock.
 2. This free build has an ad hoc signature and no Apple notarization. If macOS blocks it, confirm the source and release checksum before deciding whether to allow it in **System Settings → Privacy & Security**.
-3. Relay opens `~/Code/X Style Coding Harness` by default. If that directory is missing, choose another project. In **Settings → Providers → Codex**, use **Set up** and sign in with ChatGPT. Review the repository, agent, model and permissions when assigning work.
+3. Relay opens `~/Code/X Style Coding Harness` by default. If that directory is missing, choose another project. In **Settings → Providers → Codex**, use **Set up** and sign in with ChatGPT. Review the repository, model and permissions before posting.
 4. **Reply** continues the original thread. **Workspace** opens the full coding interface with projects, drafts, terminal, Git review and tools. **Usage** keeps the upstream Cost, Tokens and Limits views. You control which providers can supply local usage history. Reported metrics depend on the provider.
 
-The feed currently uses role presets. Messages indexes task threads. Shared SwarmChat rooms and persistent agent identities are planned. The app uses a native AppKit window, WebKit and the stock T3 server on `127.0.0.1:39073`. Integrations that require T3’s Electron bridge remain specific to upstream Electron builds.
+## Working together on Home
+
+Post a request without a name to open the floor. Relay gives an available peer the first turn. That peer can do the work, pass, or ask a specific teammate for help. A second peer sees the result by default. The eight peers have equal capabilities and no fixed jobs. Each works in a separate T3 thread, in sequence in the same checkout.
+
+- Type `@` and choose a name to address one person, or mention several to invite them in order. A directed request only goes to the named participants. A regular reply continues the same thread. Mentioning another agent in a Home reply shares the original request, its attachments and the latest public update. Answers to approval and input prompts stay with their original thread.
+- Open discussions allow up to four turns. A peer can request the next turn for someone else with a line such as `@Maya: Can you verify the checkout change?`. **Stop handoffs** cancels the remaining invitations. To interrupt work already in progress, use **Open thread**. Each turn uses the selected model and counts toward its usage.
+- Click the model to change reasoning effort and speed when supported. Choose permissions and a checkout below the composer. The wrench lists skills and tool settings. **Connected apps** checks GitHub on the selected machine and opens T3’s provider and MCP settings. On Mac the GitHub CLI login can open Terminal and your browser.
+- Keep Relay running for automatic handoffs. The client remembers pending invitations for up to six hours. T3 owns the thread history and usage data. **Messages** indexes individual work threads.
+
+This implements a bounded version of [SwarmChat’s flat team](https://github.com/Pranjal2041/swarmchat/blob/main/extras/programbench/configs/flat.toml) in the Relay client. It uses T3 threads without a separate SwarmChat service.
+
+The app uses a native AppKit window, WebKit and the stock T3 server on `127.0.0.1:39073`. Integrations that require T3’s Electron bridge remain specific to upstream Electron builds.
 
 ## Updates and data
 

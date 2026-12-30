@@ -3,17 +3,25 @@ import { chatGitStatusAtom, NO_CHAT_GIT_STATUS_ATOM, vcsEnvironment } from "../.
 import styles from "./home.module.css";
 import { T, useGT } from "gt-react";
 import { Link } from "@tanstack/react-router";
-import { useRef, useEffect, useState } from "react";
-import { ChevronDown, GitBranch, Paperclip, X } from "lucide-react";
+import { useRef, useState } from "react";
+import { GitBranch, Paperclip, X, ListChecks, Wrench, Blocks } from "lucide-react";
 import {
   type RelayAgent,
-  relayAgents,
-  taskTitle,
-  taskPrompt,
+  availablePeers,
+  openDiscussion,
+  openTurnLimit,
+  relayMentions,
+  relayPeers,
 } from "@t3tools/client-runtime/relay-feed";
 import type { EnvironmentProject } from "@t3tools/client-runtime/state/shell";
 import { squashAtomCommandFailure } from "@t3tools/client-runtime/state/runtime";
-import { resolveProvidersForCwd } from "@t3tools/client-runtime/providerSkills";
+import { ComposerControl } from "../chat/ComposerControl";
+import { ComposerSurface } from "../chat/ComposerSurface";
+import { ComposerPrimaryActions } from "../chat/ComposerPrimaryActions";
+import { BranchToolbarEnvModeSelector } from "../BranchToolbarEnvModeSelector";
+import { Dialog, DialogHeader, DialogPanel, DialogPopup, DialogTitle } from "../ui/dialog";
+import { Menu, MenuPopup, MenuItem, MenuTrigger, MenuSeparator } from "../ui/menu";
+import { useComposerChoices, useComposerTools } from "./ComposerTools";
 import {
   isProviderSendTurnSupportedImageMimeType,
   getProviderAttachmentLimitError,
@@ -22,22 +30,14 @@ import {
 } from "@t3tools/contracts/chatAttachment";
 import { prepareImageForAttachment, readFileAsDataUrl } from "../../lib/imageCompression";
 import { Button } from "../ui/button";
+import { Select, SelectItem, SelectPopup, SelectTrigger, SelectValue } from "../ui/select";
 import { projectKey } from "./project";
 import { openCommandPalette } from "../../commandPaletteBus";
-import { newMessageId, newThreadId, randomUUID } from "../../lib/utils";
-import {
-  deriveProviderInstanceEntries,
-  isProviderInstancePickerReady,
-  getDefaultProviderInstanceModel,
-} from "../../providerInstances";
-import {
-  useEnvironmentProvidersIgnoringCheckedAt,
-  useConnectedEnvironmentIds,
-} from "../../state/environments";
-import { threadEnvironment } from "../../state/threads";
-import { useOrchestrationCommand } from "../../state/use-orchestration-command";
-import { Avatar } from "./Identity";
-
+import { randomUUID } from "../../lib/utils";
+import { useConnectedEnvironmentIds } from "../../state/environments";
+import { useQuietThreadShells } from "../../state/entities";
+import { MentionInput } from "./MentionInput";
+import { useStartDiscussion } from "./DiscussionHost";
 async function prepareAttachments(
   files: File[],
   existing: UploadChatImageAttachment[],
@@ -78,31 +78,22 @@ export function NewTask({
 }: {
   projects: readonly EnvironmentProject[];
   initialProject: string;
-  initialAgent: RelayAgent;
+  initialAgent?: RelayAgent;
   inline?: boolean;
   close?: () => void;
   assigned: (key: string) => void;
 }) {
   const gt = useGT();
-  const dialog = useRef<HTMLDialogElement>(null);
   const input = useRef<HTMLTextAreaElement>(null);
-  // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- enter the browser modal layer on mount and return focus when unmounted.
-  useEffect(() => {
-    const node = dialog.current;
-    if (!node) return;
-    node.showModal();
-    input.current?.focus();
-    return () => node.close();
-  }, []);
-  const [prompt, setPrompt] = useState("");
-  const [selectedAgent, setAgent] = useState<RelayAgent | null>(null);
-  const agent = selectedAgent ?? initialAgent;
+  const [prompt, setPrompt] = useState(initialAgent ? "@" + initialAgent.name + " " : "");
+  const mentioned = relayMentions(prompt);
+  const threads = useQuietThreadShells();
   const fileInput = useRef<HTMLInputElement>(null);
   const [images, setImages] = useState<UploadChatImageAttachment[]>([]);
   const [preparing, setPreparing] = useState(false);
   const [selected, setSelected] = useState(initialProject);
-  const [instance, setInstance] = useState("");
-  const [model, setModel] = useState("");
+  const [choices, change] = useComposerChoices();
+  const [plan, setPlan] = useState(false);
   const [isolated, setIsolated] = useState(false);
   const [error, setError] = useState("");
   const [sending, setSending] = useState(false);
@@ -122,33 +113,16 @@ export function NewTask({
         )
       : NO_CHAT_GIT_STATUS_ATOM,
   );
-  const all = useEnvironmentProvidersIgnoringCheckedAt();
-  const providers = project
-    ? resolveProvidersForCwd(all.get(project.environmentId) ?? [], project.workspaceRoot)
-    : [];
-  const ready = deriveProviderInstanceEntries(providers).filter(
-    (p) =>
-      isProviderInstancePickerReady(p) &&
-      p.models.length &&
-      p.snapshot.auth.status !== "unauthenticated",
-  );
-  const provider =
-    ready.find((p) => p.instanceId === instance) ??
-    (!instance
-      ? (ready.find((p) => p.instanceId === project?.defaultModelSelection?.instanceId) ??
-        ready.find((p) => p.driverKind === "codex") ??
-        ready.find((p) => p.instanceId !== "devReplay") ??
-        ready[0])
-      : undefined);
-  const preferred =
-    provider && project?.defaultModelSelection?.instanceId === provider.instanceId
-      ? project.defaultModelSelection.model
-      : null;
-  const activeModel =
-    provider?.models.find((m) => m.slug === (model || preferred))?.slug ??
-    (!model && provider
-      ? getDefaultProviderInstanceModel(providers, provider.instanceId)
-      : undefined);
+  const tools = useComposerTools({
+    project,
+    choices,
+    change,
+    prompt,
+    edit: setPrompt,
+    busy: sending,
+    close,
+  });
+  const { provider, selection, mode, modeAllowed } = tools;
   async function attach(files: File[]) {
     if (busy.current || !files.length) return;
     busy.current = true;
@@ -163,47 +137,42 @@ export function NewTask({
     busy.current = false;
     setPreparing(false);
   }
-  const start = useOrchestrationCommand(threadEnvironment.startTurn, { reportFailure: false });
+  const start = useStartDiscussion();
   async function assign() {
-    if (busy.current || !project || !online || !provider || !activeModel || !prompt.trim()) return;
+    if (
+      busy.current ||
+      !project ||
+      !online ||
+      !provider ||
+      !selection ||
+      !modeAllowed ||
+      !prompt.trim()
+    )
+      return;
     busy.current = true;
     setSending(true);
     setError("");
     try {
-      const modelSelection = { instanceId: provider.instanceId, model: activeModel };
-      const runtimeMode = "approval-required" as const;
-      const interactionMode = "default" as const;
-      const createdAt = new Date().toISOString();
+      const peers = availablePeers(
+        threads.filter(
+          (t) => t.environmentId === project.environmentId && t.projectId === project.id,
+        ),
+        parseInt(randomUUID().slice(-2), 16) % relayPeers.length,
+      );
       const result = await start({
         environmentId: project.environmentId,
-        input: {
-          threadId: newThreadId(),
-          runtimeMode,
-          interactionMode,
-          modelSelection,
-          createdAt,
-          message: {
-            messageId: newMessageId(),
-            role: "user",
-            text: taskPrompt(agent, prompt),
-            attachments: images,
-          },
-          bootstrap: {
-            createThread: {
-              projectId: project.id,
-              title: taskTitle(agent, prompt),
-              runtimeMode,
-              interactionMode,
-              modelSelection,
-              branch: null,
-              worktreePath: null,
-              createdAt,
-            },
-            ...(isolated
-              ? { prepareWorktree: { projectCwd: project.workspaceRoot, requireWorktree: true } }
-              : {}),
-          },
+        room: openDiscussion(prompt, peers),
+        checkout: {
+          projectId: project.id,
+          modelSelection: selection,
+          runtimeMode: mode,
+          branch: null,
+          worktreePath: null,
+          interactionMode: plan ? "plan" : "default",
         },
+        request: prompt,
+        attachments: images,
+        newWorktreeRoot: isolated ? project.workspaceRoot : undefined,
       });
       if (result._tag === "Failure") {
         const cause = squashAtomCommandFailure(result);
@@ -235,233 +204,203 @@ export function NewTask({
         void assign();
       }}
     >
-      {!inline && (
-        <header>
-          <h2 id="task-heading">
-            <T>New task</T>
-          </h2>
-          <Button
-            size="icon-sm"
-            variant="ghost"
-            type="button"
-            aria-label={gt`Close`}
-            disabled={sending}
-            onClick={close}
-          >
-            <X />
-          </Button>
-        </header>
-      )}
       <fieldset disabled={sending}>
         {!inline && (
-          <label className={styles["dialog-project"]}>
+          <div className={styles["dialog-project"]}>
             <T>Repository</T>
-            <select
-              value={project ? projectKey(project) : ""}
-              onChange={(e) => {
-                setSelected(e.target.value);
-                setInstance("");
-                setModel("");
+            <Select
+              value={project ? projectKey(project) : null}
+              items={projects.map((p) => ({ value: projectKey(p), label: p.title }))}
+              onValueChange={(key) => {
+                if (!key) return;
+                setSelected(key);
+                change({});
                 setIsolated(false);
               }}
             >
-              {!project && (
-                <option value="">
-                  <T>Choose a repository</T>
-                </option>
-              )}
-              {projects.map((p) => (
-                <option key={projectKey(p)} value={projectKey(p)}>
-                  {p.title} · {p.workspaceRoot}
-                </option>
-              ))}
-            </select>
-          </label>
+              <SelectTrigger className="min-w-0 flex-1" aria-label={gt`Repository`}>
+                <SelectValue placeholder={gt`Choose a repository`} />
+              </SelectTrigger>
+              <SelectPopup>
+                {projects.map((p) => (
+                  <SelectItem key={projectKey(p)} value={projectKey(p)}>
+                    <span className="font-medium">{p.title}</span>
+                    <span className="ms-2 text-muted-foreground">{p.workspaceRoot}</span>
+                  </SelectItem>
+                ))}
+              </SelectPopup>
+            </Select>
+          </div>
         )}
-        <div className={styles["composer-box"]}>
-          <textarea
-            ref={input}
-            aria-label={gt`Task instructions`}
-            value={prompt}
-            required
-            rows={inline ? 2 : 4}
-            placeholder={gt`What should ${{ name: agent.name }} work on?`}
-            onChange={(e) => setPrompt(e.target.value)}
-            onPaste={(e) => {
-              if (e.clipboardData.files.length) {
-                e.preventDefault();
-                void attach(Array.from(e.clipboardData.files));
-              }
-            }}
-            onKeyDown={(e) => {
-              if ((e.metaKey || e.ctrlKey) && e.key === "Enter" && !e.nativeEvent.isComposing) {
-                e.preventDefault();
-                void assign();
-              }
-            }}
-          />
-          {images.length > 0 && (
-            <div className={styles["images"]}>
-              {images.map((img) => (
-                <button
-                  type="button"
-                  key={img.id}
-                  aria-description={img.name}
-                  aria-label={gt`Remove attachment`}
-                  onClick={() => setImages((items) => items.filter((item) => item !== img))}
-                >
-                  <img src={img.dataUrl} alt={img.name} />
-                  <X size={14} />
-                </button>
-              ))}
-            </div>
-          )}
-          <footer>
-            <input
-              hidden
-              type="file"
-              ref={fileInput}
-              accept="image/png,image/jpeg,image/gif,image/webp,image/heic"
-              multiple
-              onChange={(e) => {
-                void attach(Array.from(e.target.files ?? []));
-                e.target.value = "";
+        <ComposerSurface.Shell>
+          <ComposerSurface.Host className={styles["composer-box"]}>
+            <MentionInput
+              ref={input}
+              aria-label={gt`Task instructions`}
+              value={prompt}
+              required
+              rows={inline ? 2 : 4}
+              placeholder={gt`What should we work on? Type @ to mention an agent.`}
+              onValue={setPrompt}
+              onPaste={(e) => {
+                if (e.clipboardData.files.length) {
+                  e.preventDefault();
+                  void attach(Array.from(e.clipboardData.files));
+                }
+              }}
+              onKeyDown={(e) => {
+                if ((e.metaKey || e.ctrlKey) && e.key === "Enter" && !e.nativeEvent.isComposing) {
+                  e.preventDefault();
+                  void assign();
+                }
               }}
             />
-            <Button
-              type="button"
-              size="icon-sm"
-              variant="ghost"
-              disabled={preparing}
-              aria-label={gt`Attach images`}
-              onClick={() => fileInput.current?.click()}
-            >
-              <Paperclip className="size-4" />
-            </Button>
-            <label className={styles["choice"]}>
-              <Avatar agent={agent} size={20} />
-              <span>{agent.name}</span>
-              <ChevronDown size={12} />
-              <select
-                aria-label={gt`Agent`}
-                value={agent.handle}
-                onChange={(e) =>
-                  setAgent(relayAgents.find((a) => a.handle === e.target.value) ?? initialAgent)
-                }
-              >
-                {relayAgents.map((a) => (
-                  <option key={a.handle} value={a.handle}>
-                    {a.name} · @{a.handle}
-                  </option>
-                ))}
-              </select>
-            </label>
-            <div className="flex-1" />
-            {online && ready.length > 0 && (
-              <>
-                <label className={styles["choice"]}>
-                  <span>{provider?.displayName ?? gt`Provider`}</span>
-                  <ChevronDown size={12} />
-                  <select
-                    value={provider?.instanceId ?? ""}
-                    aria-label={gt`Provider`}
-                    onChange={(e) => {
-                      setInstance(e.target.value);
-                      setModel("");
-                    }}
+            {images.length > 0 && (
+              <div className={styles["images"]}>
+                {images.map((img) => (
+                  <button
+                    type="button"
+                    key={img.id}
+                    aria-description={img.name}
+                    aria-label={gt`Remove attachment`}
+                    onClick={() => setImages((items) => items.filter((item) => item !== img))}
                   >
-                    {!provider && (
-                      <option value="">
-                        <T>Choose provider</T>
-                      </option>
-                    )}
-                    {ready.map((p) => (
-                      <option key={p.instanceId} value={p.instanceId}>
-                        {p.displayName}
-                      </option>
-                    ))}
-                  </select>
-                </label>
-                {provider && (
-                  <label className={styles["choice"]}>
-                    <span>
-                      {provider.models.find((m) => m.slug === activeModel)?.name ??
-                        gt`Choose model`}
-                    </span>
-                    <ChevronDown size={12} />
-                    <select
-                      value={activeModel ?? ""}
-                      aria-label={gt`Model`}
-                      onChange={(e) => setModel(e.target.value)}
-                    >
-                      {!activeModel && (
-                        <option value="">
-                          <T>Choose model</T>
-                        </option>
-                      )}
-                      {provider.models.map((m) => (
-                        <option key={m.slug} value={m.slug}>
-                          {m.name}
-                        </option>
-                      ))}
-                    </select>
-                  </label>
-                )}
-              </>
+                    <img src={img.dataUrl} alt={img.name} />
+                    <X size={14} />
+                  </button>
+                ))}
+              </div>
             )}
-            {project ? (
-              <Button
-                type="submit"
-                size="sm-pill"
-                disabled={
-                  !online || !prompt.trim() || !provider || !activeModel || sending || preparing
-                }
+            <footer>
+              <input
+                hidden
+                type="file"
+                ref={fileInput}
+                accept="image/png,image/jpeg,image/gif,image/webp,image/heic"
+                multiple
+                onChange={(e) => {
+                  void attach(Array.from(e.target.files ?? []));
+                  e.target.value = "";
+                }}
+              />
+              <ComposerControl
+                disabled={preparing}
+                aria-label={gt`Attach images`}
+                onClick={() => fileInput.current?.click()}
               >
-                {sending ? gt`Assigning…` : inline ? gt`Post` : gt`Assign task`}
-              </Button>
-            ) : (
-              <Button
-                size="sm-pill"
-                type="button"
-                onClick={() => {
-                  close?.();
-                  openCommandPalette({ open: "add-project" });
+                <Paperclip />
+              </ComposerControl>
+              <Menu
+                onOpenChange={(open) => {
+                  if (open) tools.workspace.refresh();
                 }}
               >
-                <T>Add repository</T>
-              </Button>
-            )}
-          </footer>
-        </div>
+                <MenuTrigger render={<ComposerControl aria-label={gt`Skills and tools`} />}>
+                  <Wrench />
+                </MenuTrigger>
+                <MenuPopup align="start" className="max-h-72 overflow-auto">
+                  {tools.skills.map((skill) => (
+                    <MenuItem
+                      key={skill.path + skill.name}
+                      onClick={() => {
+                        setPrompt(
+                          (value) =>
+                            value +
+                            (value && !value.endsWith(" ") ? " " : "") +
+                            "$" +
+                            skill.name +
+                            " ",
+                        );
+                        requestAnimationFrame(() => input.current?.focus());
+                      }}
+                    >
+                      <Wrench />
+                      {"$" + skill.name}
+                    </MenuItem>
+                  ))}
+                  {tools.skills.length > 0 && <MenuSeparator />}
+                  <MenuItem render={<Link to="/settings/tools" onClick={close} />}>
+                    <Blocks />
+                    <T>Manage tools</T>
+                  </MenuItem>
+                  <MenuItem onClick={tools.setup}>
+                    <T>Manage providers</T>
+                  </MenuItem>
+                </MenuPopup>
+              </Menu>
+              <ComposerControl aria-pressed={plan} onClick={() => setPlan(!plan)}>
+                <ListChecks />
+                <T>Plan</T>
+              </ComposerControl>
+              <div className="flex-1" />
+              {online && tools.picker}
+              {project ? (
+                <ComposerPrimaryActions
+                  compact={false}
+                  canOperateThread={!!online}
+                  pendingAction={null}
+                  isRunning={false}
+                  canInterrupt={false}
+                  isSendBusy={sending}
+                  isSendHeld={preparing}
+                  sendDisabledReason={
+                    !modeAllowed ? gt`Choose an available permission mode.` : null
+                  }
+                  isEnvironmentUnavailable={!online}
+                  isPreparingWorktree={false}
+                  hasSendableContent={!!prompt.trim() && !!selection && !preparing}
+                  hideCompactToggle
+                  onPreviousPendingQuestion={() => {}}
+                  onInterrupt={() => {}}
+                />
+              ) : (
+                <Button
+                  size="sm-pill"
+                  type="button"
+                  onClick={() => {
+                    close?.();
+                    openCommandPalette({ open: "add-project" });
+                  }}
+                >
+                  <T>Add repository</T>
+                </Button>
+              )}
+            </footer>
+          </ComposerSurface.Host>
+        </ComposerSurface.Shell>
         <div className={styles["task-options"]}>
           {project && !project.isScratch && (
-            <label className={styles["choice"]}>
-              <GitBranch size={13} />
-              <span>
-                {isolated ? gt`New worktree` : gt`Current checkout`}
-                {!isolated && checkout?.refName && " · " + checkout.refName}
-              </span>
-              <ChevronDown size={12} />
-              <select
-                aria-label={gt`Use a separate worktree`}
-                value={isolated ? "worktree" : "current"}
-                onChange={(e) => setIsolated(e.target.value === "worktree")}
-              >
-                <option value="current">{gt`Current checkout`}</option>
-                <option value="worktree">{gt`New worktree`}</option>
-              </select>
-            </label>
+            <>
+              <BranchToolbarEnvModeSelector
+                envLocked={false}
+                effectiveEnvMode={isolated ? "worktree" : "local"}
+                activeWorktreePath={null}
+                onEnvModeChange={(env) => setIsolated(env === "worktree")}
+              />
+              {checkout?.refName && (
+                <span className="flex min-w-0 items-center gap-1.5">
+                  <GitBranch size={13} className="shrink-0" />
+                  <span className="truncate">{checkout.refName}</span>
+                </span>
+              )}
+            </>
           )}
-          {online && (!provider || provider.instanceId === "devReplay") ? (
+          <div className="flex-1" />
+          {!mentioned.length && <span>{gt`Team · up to ${{ count: openTurnLimit }} turns`}</span>}
+          {online && tools.permissions}
+        </div>
+        {online && (!provider || provider.instanceId === "devReplay") && (
+          <p>
             <Link to="/settings/providers" onClick={close}>
               {provider ? gt`Replay is for testing only.` : gt`Set up a provider`}
             </Link>
-          ) : (
-            <span>
-              <T>Supervised mode</T>
-            </span>
-          )}
-        </div>
+          </p>
+        )}
+        {online && provider && !modeAllowed && (
+          <p role="alert">
+            <T>Choose an available permission mode.</T>
+          </p>
+        )}
         {project && !online && (
           <p role="alert">
             <T>Reconnect to this machine to assign work.</T>
@@ -477,19 +416,22 @@ export function NewTask({
   );
   if (inline) return form;
   return (
-    <dialog
-      className={styles["relay-dialog"]}
-      ref={dialog}
-      aria-labelledby="task-heading"
-      onCancel={(e) => {
-        e.preventDefault();
-        if (!sending) close?.();
-      }}
-      onClick={(e) => {
-        if (e.target === dialog.current && !sending && !prompt && !images.length) close?.();
+    <Dialog
+      open
+      onOpenChange={(open) => {
+        if (!open && !sending) close?.();
       }}
     >
-      {form}
-    </dialog>
+      <DialogPopup initialFocus={input} className="sm:max-w-2xl">
+        <DialogHeader>
+          <DialogTitle>
+            <T>New task</T>
+          </DialogTitle>
+        </DialogHeader>
+        <DialogPanel>
+          <div className={styles["relay-dialog"]}>{form}</div>
+        </DialogPanel>
+      </DialogPopup>
+    </Dialog>
   );
 }

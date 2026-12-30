@@ -45,6 +45,7 @@ for size in 16 32 128 256 512; do
 done
 iconutil -c icns "$tmp/Relay.iconset" -o "$resources/Relay.icns"
 cp "$root"/{BUILD,REVISION,LICENSE,TRADEMARK.md,'Open Relay.command',launch.sh,update.sh} "$resources/"
+install -m 755 scripts/relay/GitHub.command "$resources/GitHub.command"
 mv "$root/Runtime" "$resources/"
 ln -s Relay.app/Contents/Resources/Runtime "$root/Runtime"
 codesign --force --sign - "$app"
