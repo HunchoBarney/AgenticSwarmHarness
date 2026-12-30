@@ -1,7 +1,9 @@
+import { showsRelayHome } from "./sidebar/mainAppLocation";
 import { useAtomValue } from "@effect/atom-react";
 import { useGT } from "gt-react";
 import * as Schema from "effect/Schema";
 import {
+  createContext,
   useEffect,
   useState,
   useSyncExternalStore,
@@ -426,6 +428,9 @@ function SidebarControl({ showSidebar }: { readonly showSidebar: boolean }) {
   );
 }
 
+// Both pages use the same sidebar frame, width, keyboard shortcuts and mobile sheet.
+export const HomeSidebar = createContext<(content: ReactNode) => ReactNode>((content) => content);
+
 export function AppSidebarLayout({
   children,
   showSidebar = true,
@@ -480,6 +485,31 @@ export function AppSidebarLayout({
     ...windowControlsInsetStyle,
   } as CSSProperties;
 
+  const home = showsRelayHome(renderedPathname);
+  const sidebar = (content: ReactNode) => (
+    <Sidebar
+      side="left"
+      collapsible="offcanvas"
+      data-app-sidebar=""
+      {...sidebarArea}
+      role="navigation"
+      aria-label={home ? gt`Main` : gt`Threads`}
+      resizable={{
+        collapseOnResize: true,
+        maxWidth: sidebarMaximumWidth,
+        minWidth: sidebarMinimumWidth,
+        shouldAcceptWidth: ({ currentWidth, nextWidth, wrapper }) =>
+          nextWidth <= currentWidth ||
+          wrapper.clientWidth - nextWidth >= THREAD_MAIN_CONTENT_MIN_WIDTH,
+        storageKey: THREAD_SIDEBAR_WIDTH_STORAGE_KEY,
+        onResize: setSidebarWidth,
+      }}
+      style={windowControlsInsetStyle}
+    >
+      {content}
+      <SidebarRail onDoubleClick={resetSidebarWidth} />
+    </Sidebar>
+  );
   return (
     <PanelAnimationSuppressionProvider value={panelAnimationsSuppressed}>
       <SidebarProvider
@@ -492,31 +522,10 @@ export function AppSidebarLayout({
         {showSidebar ? (
           <>
             <SidebarBrandWidthProbe isElectron={isElectron} onWidthChange={setBrandWidth} />
-            <Sidebar
-              side="left"
-              collapsible="offcanvas"
-              data-app-sidebar=""
-              {...sidebarArea}
-              role="navigation"
-              aria-label={gt`Threads`}
-              resizable={{
-                collapseOnResize: true,
-                maxWidth: sidebarMaximumWidth,
-                minWidth: sidebarMinimumWidth,
-                shouldAcceptWidth: ({ currentWidth, nextWidth, wrapper }) =>
-                  nextWidth <= currentWidth ||
-                  wrapper.clientWidth - nextWidth >= THREAD_MAIN_CONTENT_MIN_WIDTH,
-                storageKey: THREAD_SIDEBAR_WIDTH_STORAGE_KEY,
-                onResize: setSidebarWidth,
-              }}
-              style={windowControlsInsetStyle}
-            >
-              <ThreadSidebar routeReveal={sidebarRouteReveal} />
-              <SidebarRail onDoubleClick={resetSidebarWidth} />
-            </Sidebar>
+            {!home && sidebar(<ThreadSidebar routeReveal={sidebarRouteReveal} />)}
           </>
         ) : null}
-        {children}
+        <HomeSidebar value={sidebar}>{children}</HomeSidebar>
         <BackgroundThreadAnnouncer />
         <RecentThreadSwitcher />
         <SidebarControl showSidebar={showSidebar} />

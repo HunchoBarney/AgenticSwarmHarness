@@ -1,23 +1,39 @@
-import { Outlet, createFileRoute, redirect } from "@tanstack/react-router";
+import { RelayHome } from "../components/relay/Home";
+import { HostedEmptyState } from "../components/HostedEmptyState";
+import { useEnvironments } from "../state/environments";
+import { Outlet, useMatches, createFileRoute, redirect } from "@tanstack/react-router";
 
 import { ThreadRouteView } from "../components/ThreadRouteView";
 import { GlobalVoiceInputIndicator } from "../components/chat/GlobalVoiceInputIndicator";
-import { isAppModalPage } from "../components/sidebar/mainAppLocation";
+import { isAppModalPage, showsRelayHome } from "../components/sidebar/mainAppLocation";
 import { SidebarInset } from "../components/ui/sidebar";
 import { resolveThreadRouteTarget } from "../threadRoutes";
 import { retainThreadFindForRoute } from "../components/chat/threadFindStore";
 import { ThreadLinkPrompt } from "../components/promptLinks/ThreadLinkPrompt";
 import { useShownThreadRouteTarget } from "../hooks/useShownThreadRouteTarget";
 
+function Feed() {
+  const { authGateState } = Route.useRouteContext();
+  const { environments, isReady } = useEnvironments();
+  if (authGateState.status === "hosted-static") {
+    if (!isReady) return null;
+    if (environments.length === 0) return <HostedEmptyState />;
+  }
+  return <RelayHome />;
+}
+
 function ChatRouteLayout() {
   // Render both routes here so draft promotion keeps the same ChatView mounted.
+  const home = useMatches({ select: (matches) => showsRelayHome(matches.at(-1)?.pathname ?? "") });
   const { shownTarget, modalOpen } = useShownThreadRouteTarget();
   return (
     <>
       {shownTarget?.kind === "server" && !modalOpen ? (
         <ThreadLinkPrompt threadRef={shownTarget.threadRef} />
       ) : null}
-      {shownTarget ? (
+      {home ? (
+        <Feed />
+      ) : shownTarget ? (
         <ThreadRouteView target={shownTarget} background={modalOpen} />
       ) : modalOpen ? (
         <SidebarInset className="h-dvh" />

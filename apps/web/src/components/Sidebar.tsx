@@ -81,7 +81,7 @@ import {
 } from "@t3tools/client-runtime/environment";
 import { resolveListedAncestorThreadRef } from "@t3tools/client-runtime/state/threads";
 
-import { ChevronDownIcon, ListFilterIcon, PlusIcon, XIcon } from "lucide-react";
+import { ChevronDownIcon, House, ListFilterIcon, PlusIcon, XIcon } from "lucide-react";
 import {
   memo,
   useEffect,
@@ -96,7 +96,13 @@ import {
 } from "react";
 import { flushSync } from "react-dom";
 import { useStore } from "zustand";
-import { type AnyRouter, type HistoryState, useMatches, useRouter } from "@tanstack/react-router";
+import {
+  type AnyRouter,
+  type HistoryState,
+  Link,
+  useMatches,
+  useRouter,
+} from "@tanstack/react-router";
 
 import {
   isAtomCommandInterrupted,
@@ -259,7 +265,7 @@ import { threadChipCopyTarget } from "@t3tools/client-runtime/thread-reference";
 import { blockConfirmationShortcut, isInsideKeybindingCapture } from "../shortcuts/dispatcher";
 import { Button } from "./ui/button";
 import { SharedTooltipTrigger } from "./ui/shared-tooltip";
-import { SidebarContent, SidebarGroup, useSidebarMobile } from "./ui/sidebar";
+import { SidebarContent, SidebarGroup, SidebarMenuButton, useSidebarMobile } from "./ui/sidebar";
 import {
   joinableGroups,
   openThreadGroupDialog,
@@ -3784,6 +3790,12 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
   return (
     <SidebarFolderDrop>
       <SidebarChromeHeader isElectron={isElectron} />
+      <div className="px-(--sidebar-content-inset)">
+        <SidebarMenuButton render={<Link to="/" />} onClick={() => setOpenMobile(false)}>
+          <House />
+          <T>Home</T>
+        </SidebarMenuButton>
+      </div>
       <SidebarContent
         ref={sidebarContentRef}
         className={cn(

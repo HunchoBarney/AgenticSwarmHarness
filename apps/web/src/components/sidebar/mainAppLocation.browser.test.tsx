@@ -5,6 +5,7 @@ import { userEvent } from "vite-plus/test/browser";
 import { render } from "../../../test/render";
 import {
   startMainAppLocationTracking,
+  showsRelayHome,
   useCloseAppModal,
   useNavigateToMainApp,
 } from "./mainAppLocation";
@@ -35,6 +36,21 @@ async function settled(router: AnyRouter, navigation: Promise<void>) {
 }
 
 describe("main app return location", () => {
+  it("keeps Home under Settings and Usage and restores the workspace behind thread dialogs", async () => {
+    await using screen = await render(<ReturnControls />, { router: "/" });
+    const router = screen.router!;
+    using _tracking = { [Symbol.dispose]: startMainAppLocationTracking(router) };
+    expect(showsRelayHome("/")).toBe(true);
+    await settled(router, router.navigate({ href: "/settings/providers" }));
+    expect(showsRelayHome(router.state.location.pathname)).toBe(true);
+    await settled(router, router.navigate({ href: "/usage" }));
+    expect(showsRelayHome(router.state.location.pathname)).toBe(true);
+    await settled(router, router.navigate({ href: THREAD_PATH }));
+    expect(showsRelayHome(router.state.location.pathname)).toBe(false);
+    await settled(router, router.navigate({ href: "/settings/general" }));
+    expect(showsRelayHome(router.state.location.pathname)).toBe(false);
+  });
+
   it("closes Usage without leaving the current document when the app started with history", async () => {
     await using screen = await render(<ReturnControls />, { router: "/" });
     const router = screen.router!;

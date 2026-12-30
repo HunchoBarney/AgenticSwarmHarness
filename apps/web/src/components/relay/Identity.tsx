@@ -10,7 +10,7 @@ export function RelayLogo() {
   );
 }
 
-export function Avatar({ agent, size = 50 }: { agent: RelayAgent; size?: number }) {
+export function Avatar({ agent, size = 34 }: { agent: RelayAgent; size?: number }) {
   const { color, handle } = agent;
   const wide = handle === "backend";
   return (
@@ -73,7 +73,7 @@ export function useRelayLabels() {
     stopped: gt`Stopped`,
     offline: gt`Offline`,
     idle: gt`Idle`,
-    "For you": gt`For you`,
+    Home: gt`Home`,
     Bookmarks: gt`Bookmarks`,
     Messages: gt`Messages`,
     Agents: gt`Agents`,

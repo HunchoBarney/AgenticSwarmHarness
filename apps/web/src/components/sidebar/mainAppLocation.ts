@@ -141,6 +141,14 @@ export function startMainAppLocationTracking(router: AnyRouter): () => void {
   };
 }
 
+/** Keep the same feed, editors and sidebar mounted underneath a utility dialog. */
+export function showsRelayHome(pathname: string) {
+  if (pathname === "/") return true;
+  if (!isAppModalPage(pathname)) return false;
+  const previous = appModalReturnLocations.at(-1)?.href;
+  return previous === undefined || previous.split(/[?#]/, 1)[0] === "/";
+}
+
 /** The thread Settings or Usage opened over, for views mounted while the modal is open. */
 export function getAppModalReturnThreadTarget() {
   return appModalReturnLocations.at(-1)?.threadTarget ?? null;

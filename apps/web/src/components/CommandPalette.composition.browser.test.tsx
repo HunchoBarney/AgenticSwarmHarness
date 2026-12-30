@@ -5,7 +5,8 @@ import { DEFAULT_CLIENT_SETTINGS } from "@t3tools/contracts/settings";
 import { EnvironmentId, ProjectId } from "@t3tools/contracts/baseSchemas";
 import { ProviderDriverKind, ProviderInstanceId } from "@t3tools/contracts/providerInstance";
 import type { ServerProvider } from "@t3tools/contracts/server";
-import { scopeProjectRef } from "@t3tools/client-runtime/environment";
+import { readLastUsedProjectKey } from "../hooks/useHandleNewThread";
+import { scopedProjectKey, scopeProjectRef } from "@t3tools/client-runtime/environment";
 import type { EnvironmentProject } from "@t3tools/client-runtime/state/shell";
 import { act, render, stubGlobal } from "../../test/render";
 import { CommandPalette } from "./CommandPalette";
@@ -87,7 +88,8 @@ vi.mock("../hooks/useScratchProject", () => ({
     scratchWorkspaceRootFor: () => null,
   }),
 }));
-vi.mock("../hooks/useHandleNewThread", () => ({
+vi.mock("../hooks/useHandleNewThread", async (original) => ({
+  ...(await original<typeof import("../hooks/useHandleNewThread")>()),
   useHandleNewThread: () => ({
     activeDraftThread: null,
     activeThread: null,
@@ -254,6 +256,23 @@ it("rejects a picked POSIX folder whose name ends in a space instead of adding i
   expect(scopes.openDraft).not.toHaveBeenCalled();
 });
 
+it("keeps a newly added repository selected on Home without opening a draft", async () => {
+  setup();
+  scopes.addProject.mockImplementation(async (command) => {
+    if (!command) throw new Error("Missing create command");
+    return { _tag: "Success", value: { id: command.input.projectId } };
+  });
+  await using screen = await render(<CommandPalette>{null}</CommandPalette>, { router: "/" });
+  await submitProjectAdd("Local folder", "/workspace/new");
+  const id = scopes.addProject.mock.calls[0]?.[0]?.input.projectId;
+  if (!id) throw new Error("Missing project id");
+  await vi.waitFor(() =>
+    expect(readLastUsedProjectKey()).toBe(scopedProjectKey(scopeProjectRef(environmentId, id))),
+  );
+  expect(scopes.openDraft).not.toHaveBeenCalled();
+  expect(screen.router?.state.location.pathname).toBe("/");
+});
+
 it.each([
   {
     submits: ["next", "right"],
@@ -273,7 +292,9 @@ it.each([
     await reply.promise;
     return { _tag: "Success", value: { id: command.input.projectId } };
   });
-  await using _screen = await render(<CommandPalette>{null}</CommandPalette>);
+  await using _screen = await render(<CommandPalette>{null}</CommandPalette>, {
+    router: "/workspace",
+  });
   const [first, ...rest] = row.submits;
   await submitProjectAdd("Local folder", `/workspace/${first}`);
   for (const name of rest) {

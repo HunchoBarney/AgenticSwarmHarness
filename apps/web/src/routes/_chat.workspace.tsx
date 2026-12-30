@@ -1,3 +1,4 @@
+import { useRelayProjectKey } from "../components/relay/project";
 import { workspaceAreaProps } from "../lib/workspaceFocus";
 import { readNewThreadProjectRef } from "../lib/newThreadProject";
 import { RefreshIcon } from "~/components/ui/refresh-icon";
@@ -72,6 +73,7 @@ function IndexDraftLanding() {
 
   const homeProject = pickHomeProject({
     projects,
+    selectedKey: useRelayProjectKey(),
     threads,
     connectedEnvironmentIds: connected,
     primary,

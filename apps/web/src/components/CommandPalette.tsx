@@ -1,3 +1,4 @@
+import { projectKey, selectRelayProject } from "./relay/project";
 import { thrownErrorMessage } from "@t3tools/client-runtime/errors";
 import { msg, T, useGT, useMessages, Var } from "gt-react";
 import { type MessageResolver } from "../i18n/messages";
@@ -6,6 +7,7 @@ import { threadPullRequestLinkMode } from "@t3tools/client-runtime/thread-pull-r
 import { visibleThreadPullRequests } from "@t3tools/shared/threadPullRequests";
 
 import {
+  scopedProjectKey,
   scopedThreadKey,
   scopeProjectRef,
   scopeThreadRef,
@@ -757,6 +759,10 @@ function OpenCommandPaletteDialog(props: {
     projectOpen: ReturnType<typeof captureProjectOpen>,
   ): Promise<void> => {
     if (!projectOpen.isCurrent()) return;
+    if (projectOpen.pathname === "/" && router.latestLocation.pathname === "/") {
+      selectRelayProject(scopedProjectKey(projectRef));
+      return;
+    }
     if (project !== null && (await moveDraftToAddedProject(project, projectOpen.pathname))) return;
     if (router.latestLocation.pathname === projectOpen.pathname) {
       await openProjectNewThread(projectRef);
@@ -1078,6 +1084,10 @@ function OpenCommandPaletteDialog(props: {
   );
 
   const openProjectFromSearch = async (project: (typeof projects)[number]) => {
+    if (router.latestLocation.pathname === "/") {
+      selectRelayProject(projectKey(project));
+      return;
+    }
     const group = projectGroupByTargetKey.get(`${project.environmentId}:${project.id}`);
     const groupedProjectKeys = group
       ? new Set(
@@ -2473,6 +2483,11 @@ function OpenCommandPaletteDialog(props: {
         }).then((result) =>
           reportProjectFailure(gt`Failed to unarchive project`, result, messages),
         );
+      }
+      if (router.latestLocation.pathname === "/") {
+        selectRelayProject(projectKey(existing));
+        closeProjectView();
+        return;
       }
       if (await moveDraftToAddedProject(existing, router.latestLocation.pathname)) {
         closeProjectView();

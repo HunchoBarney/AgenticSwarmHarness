@@ -18,6 +18,7 @@ final class Relay: NSObject, NSApplicationDelegate, NSWindowDelegate, WKNavigati
     private let server = Process()
     private var window: NSWindow!
     private var page: WKWebView!
+    private var titleTheme: NSKeyValueObservation?
     private let status = NSTextField(labelWithString: "Opening Relay…")
     private var project = ""
     private var detached = false
@@ -42,6 +43,17 @@ final class Relay: NSObject, NSApplicationDelegate, NSWindowDelegate, WKNavigati
         page.uiDelegate = self
         page.allowsBackForwardNavigationGestures = true
         page.isHidden = true
+        // T3 writes the active palette's chrome color to the document theme-color.
+        // Keep the web view's system color preference independent of the title bar.
+        window.titlebarAppearsTransparent = true
+        window.titleVisibility = .hidden
+        titleTheme = page.observe(\.themeColor, options: [.initial, .new]) { [weak self] _, _ in
+            DispatchQueue.main.async {
+                guard let self, let color = self.page.themeColor else { return }
+                self.window.backgroundColor = color
+                self.page.underPageBackgroundColor = color
+            }
+        }
         let content = window.contentView!
         for view: NSView in [page, status] {
             view.translatesAutoresizingMaskIntoConstraints = false

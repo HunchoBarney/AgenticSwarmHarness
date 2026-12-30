@@ -4,11 +4,13 @@ import type {
 } from "@t3tools/client-runtime/state/shell";
 import type { EnvironmentId } from "@t3tools/contracts/baseSchemas";
 
+import { projectKey } from "./components/relay/project";
 import { sortScopedProjectsForSidebar } from "./components/Sidebar.logic";
 
 /** The project whose draft the workspace opens. */
 export function pickHomeProject(input: {
   projects: ReadonlyArray<EnvironmentProject>;
+  selectedKey?: string;
   threads: ReadonlyArray<EnvironmentThreadShell>;
   connectedEnvironmentIds: ReadonlyArray<EnvironmentId>;
   primary: {
@@ -16,6 +18,10 @@ export function pickHomeProject(input: {
     readonly connection: { readonly phase: string };
   } | null;
 }): EnvironmentProject | null {
+  const selected =
+    input.selectedKey &&
+    input.projects.find((p) => !p.archivedAt && projectKey(p) === input.selectedKey);
+  if (selected) return selected;
   const recentProjects = sortScopedProjectsForSidebar(
     input.projects.filter((project) => project.archivedAt == null),
     input.threads,

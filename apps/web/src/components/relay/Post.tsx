@@ -20,6 +20,7 @@ import {
   assistant,
   feedStatus,
   relayPost,
+  taskPrompt,
 } from "@t3tools/client-runtime/relay-feed";
 import { squashAtomCommandFailure } from "@t3tools/client-runtime/state/runtime";
 import { derivePendingThreadRequests } from "@t3tools/client-runtime/state/thread-requests";
@@ -37,6 +38,7 @@ type CardProps = {
   thread: EnvironmentThreadShell;
   project: string;
   bookmarked: boolean;
+  conversation: boolean;
   toggleBookmark: () => void;
   filter: (name: string) => void;
 };
@@ -47,7 +49,7 @@ export function Post(props: CardProps) {
   const labels = useRelayLabels();
   const element = useRef<HTMLElement>(null);
   const [visible, setVisible] = useState(false);
-  const [writing, setWriting] = useState(false);
+  const [writing, setWriting] = useState(props.conversation);
   const [draft, setDraft] = useState("");
   const [notice, setNotice] = useState("");
   const [error, setError] = useState("");
@@ -114,7 +116,13 @@ export function Post(props: CardProps) {
     return () => window.clearTimeout(timer);
   }, [notice]);
   const excerpt = question?.question ?? post?.text ?? "";
-  const [expanded, setExpanded] = useState(false);
+  const [expanded, setExpanded] = useState(props.conversation);
+  const history = expanded
+    ? projection?.messages.filter(
+        (m) => m.role !== "system" && m.text.trim() && m.id !== post?.revision,
+      )
+    : null;
+  const prefix = agent ? taskPrompt(agent, "") : "";
   const link = { to: "/$environmentId/$threadId", params: { environmentId, threadId } } as const;
   async function send(value: string) {
     if (busy.current || !online || review || !value.trim()) return;
@@ -148,16 +156,21 @@ export function Post(props: CardProps) {
                 dispatchMode: working ? "queue" : "auto",
               },
             });
-      if (result._tag === "Failure") throw squashAtomCommandFailure(result);
-      setDraft("");
-      setWriting(false);
-      setNotice(simple ? gt`Answer sent` : working ? gt`Follow-up queued` : gt`Reply sent`);
+      if (result._tag === "Failure") {
+        const cause = squashAtomCommandFailure(result);
+        setError(
+          cause instanceof Error ? cause.message : gt`Could not send. Your draft is still here.`,
+        );
+      } else {
+        setDraft("");
+        setWriting(props.conversation);
+        setNotice(simple ? gt`Answer sent` : working ? gt`Follow-up queued` : gt`Reply sent`);
+      }
     } catch (err) {
       setError(err instanceof Error ? err.message : gt`Could not send. Your draft is still here.`);
-    } finally {
-      setPending(false);
-      busy.current = false;
     }
+    setPending(false);
+    busy.current = false;
   }
   return (
     <article className={styles["relay-post"]} ref={element}>
@@ -172,7 +185,14 @@ export function Post(props: CardProps) {
         <header>
           <button className={styles["post-byline"]} onClick={() => filter(name)}>
             <strong>{name}</strong>
-            {agent && <BadgeCheck size={18} fill="#1d9bf0" stroke="#06090b" strokeWidth={2.5} />}
+            {agent && (
+              <BadgeCheck
+                size={15}
+                fill="var(--primary)"
+                stroke="var(--primary-foreground)"
+                strokeWidth={2.5}
+              />
+            )}
             <span>@{agent?.handle ?? "agent"}</span>
           </button>
           <span>·</span>
@@ -190,10 +210,29 @@ export function Post(props: CardProps) {
         </header>
         <div className={styles["post-content"]}>
           {excerpt && (
-            <Link className={styles["post-title"]} {...link}>
+            <button
+              className={styles["post-title"]}
+              aria-expanded={expanded}
+              onClick={() => setExpanded(!expanded)}
+            >
               {title}
-            </Link>
+            </button>
           )}
+          {history?.map((m) => {
+            const own = m.role === "user" && !m.senderThreadId;
+            const text =
+              own && prefix && m.text.startsWith(prefix) ? m.text.slice(prefix.length) : m.text;
+            if (
+              (own && text === title) ||
+              (post?.followUp && m === history.at(-1) && text === post.followUp)
+            )
+              return null;
+            return (
+              <div className={styles["post-followup"]} key={m.id}>
+                <strong>{own ? gt`You` : name}</strong> {text}
+              </div>
+            );
+          })}
           <div className={styles["post-text"]}>
             {excerpt ? (expanded ? excerpt : excerpt.slice(0, 420)) : title}
             {excerpt.length > 420 && (
@@ -341,6 +380,7 @@ export function Post(props: CardProps) {
             disabled={!canReply}
             onClick={() => {
               setWriting(!writing);
+              if (!writing) setExpanded(true);
               setNotice("");
               requestAnimationFrame(() => input.current?.focus());
             }}
