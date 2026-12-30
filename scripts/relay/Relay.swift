@@ -296,14 +296,37 @@ final class Relay: NSObject, NSApplicationDelegate, NSWindowDelegate, WKNavigati
                 let checkBoard = """
                 const request = JSON.stringify({repo: "smoke", op: "read", agents: ["Maya"]});
                 const reply = await window.webkit.messageHandlers.relayBoard.postMessage(request);
-                return Array.isArray(JSON.parse(reply).value.messages);
+                if (!Array.isArray(JSON.parse(reply).value.messages)) return false;
+                const page = await window.webkit.messageHandlers.relayBoard.postMessage(JSON.stringify({op: "map"}));
+                // Verify the packaged UI can run the upstream force-layout worker in WebKit.
+                const frame = document.createElement("iframe");
+                frame.setAttribute("sandbox", "allow-scripts");
+                frame.style.cssText = "position:fixed; inset:0; width:720px; height:480px";
+                frame.srcdoc = JSON.parse(page).value;
+                return await new Promise(resolve => {
+                  const channel = new MessageChannel();
+                  const timeout = setTimeout(() => resolve(false), 20000);
+                  channel.port1.onmessage = ({data}) => {
+                    if (data.kind !== "ready") return;
+                    clearTimeout(timeout);
+                    channel.port1.close();
+                    frame.remove();
+                    resolve(data.count === 64 && data.mode === "web");
+                  };
+                  frame.onload = () => {
+                    frame.contentWindow.postMessage(null, "*", [channel.port2]);
+                    const people = Array.from({length:64}, (_, i) => ({id:"A"+i, name:"A"+i, fields:{}}));
+                    channel.port1.postMessage({people, events:[], appearance:"dark", focus:"", playback:false});
+                  };
+                  document.body.append(frame);
+                });
                 """
                 self.page.callAsyncJavaScript(checkBoard, arguments: [:], in: nil, in: .page) { result in
                     if case .success(let value) = result, value as? Bool == true {
-                        print("Relay rendered in WebKit and connected to SwarmChat.")
+                        print("Relay rendered in WebKit, connected to SwarmChat and drew the 64-agent map.")
                         NSApp.terminate(nil)
                     } else {
-                        self.fail("SwarmChat bridge failed.")
+                        self.fail("SwarmChat bridge or map failed.")
                     }
                 }
             } else {

@@ -11,9 +11,18 @@ type Props = Omit<ComponentPropsWithRef<"textarea">, "onChange" | "ref" | "value
   value: string;
   onValue: (value: string) => void;
   mentions?: boolean;
+  suggestions?: readonly RelayAgent[];
 };
 
-export function MentionInput({ ref, value, onValue, mentions = true, onKeyDown, ...props }: Props) {
+export function MentionInput({
+  ref,
+  value,
+  onValue,
+  suggestions,
+  mentions = true,
+  onKeyDown,
+  ...props
+}: Props) {
   const id = useId();
   const gt = useGT();
   const list = useRef<HTMLDivElement>(null);
@@ -21,7 +30,9 @@ export function MentionInput({ ref, value, onValue, mentions = true, onKeyDown, 
   const [index, setIndex] = useState(0);
   const token = mentions && cursor !== null ? mentionAt(value, cursor) : null;
   const team = use(TeamContext);
-  const choices = token ? team.agents.filter((a) => a.handle.startsWith(token.query)) : [];
+  const choices = token
+    ? (suggestions ?? team.agents).filter((a) => a.handle.startsWith(token.query))
+    : [];
   const active = choices[index] ? index : 0;
 
   function update(el: HTMLTextAreaElement) {

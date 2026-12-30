@@ -15,7 +15,7 @@ fetch 'https://codeload.github.com/Pranjal2041/swarmchat/tar.gz/5ee0c0e307e7b58e
 tar -xzf "$work/source.tgz" -C "$work"
 cp -R "$work"/swarmchat-*/swarmchat "$dest/"
 cp "$work"/swarmchat-*/LICENSE "$dest/LICENSE-SwarmChat"
-cp scripts/relay/swarm.py scripts/relay/integration.py "$dest/"
+cp scripts/relay/swarm.py scripts/relay/integration.py scripts/relay/map.js "$dest/"
 fetch 'https://github.com/astral-sh/python-build-standalone/releases/download/20261215/cpython-3.13.18%2B20261215-aarch64-apple-darwin-install_only_stripped.tar.gz' \
   d48c41b0e03bb060c3a87e18b00e4b1947671fb0286fa6c9066e1637f40c82c8
 tar -xzf "$work/source.tgz" -C "$dest"

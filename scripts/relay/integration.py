@@ -31,8 +31,11 @@ def review(db, req):
 
 
 def integrate(db, req):
-    root = req["root"]
     project = Path(req["project"]).resolve(strict=True)
+    # One review per topic and physical repository. Keep old primary reviews readable.
+    root = req["root"]
+    if req.get("projectRoot") and project != Path(req["projectRoot"]).resolve(strict=True):
+        root += "/" + hashlib.sha256(str(project).encode()).hexdigest()
     if Path(git(project, "rev-parse", "--show-toplevel")).resolve() != project:
         raise ReviewFailure("Choose the repository root.")
     tip = clean(project)

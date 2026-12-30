@@ -39,6 +39,8 @@
       "entry": [
         // Standalone upstream tools remain available without the upstream publishing workflows.
         "smoke-cli-archive.ts",
+        // The native SwarmChat bridge loads this adapter into its isolated map page.
+        "relay/map.js",
         // These fixture scripts are injected into a browser page by path.
         "fixtures/*/*.js",
         "generate-mobile-wrapped.ts",

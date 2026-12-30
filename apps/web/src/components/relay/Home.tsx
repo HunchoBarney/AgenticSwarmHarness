@@ -69,7 +69,9 @@ import { RelayMessages } from "../chat/relayMessages";
 import { RelayThread } from "./RelayThread";
 import { hasBoard, useBoard } from "./Swarm";
 import { BoardFeed, StopSwarm } from "./BoardFeed";
-import { ownerName, TeamContext, useTeam } from "./roster";
+import { ProjectMenu, ProjectSettings } from "./Projects";
+import { RoomEditor, RoomsBar } from "./SwarmRooms";
+import { ownerName, TeamContext, useTeam, type SwarmRoom } from "./roster";
 import { PanelResize } from "./PanelResize";
 import { AgentDirectory } from "./AgentDirectory";
 import type { Choices } from "./ComposerTools";
@@ -108,7 +110,10 @@ export function RelayHome() {
   });
   const machine = current?.environmentId ?? primary?.environmentId;
   const repo = current ? projectKey(current) : "";
-  const team = useTeam(repo);
+  const [space, chooseSpace] = useLocalStorage("relay.active-swarm.v1." + repo, "", Schema.String);
+  const team = useTeam(repo, space);
+  const [manage, settings] = useState("");
+  const [editor, edit] = useState<{ repo: string; room: SwarmRoom | null } | null>(null);
 
   const [width, saveWidth] = useLocalStorage("relay.panelWidth.v1", null, widthSchema);
   const links = useDiscussionLinks(repo);
@@ -130,15 +135,29 @@ export function RelayHome() {
   const topics = saved
     .filter((k) => k.startsWith(bookmarkPrefix))
     .map((k) => k.slice(bookmarkPrefix.length));
-  const board = useBoard(
+  const source = useBoard(
     repo,
     query.trim(),
     limit,
     view === "Bookmarks" ? topics.join(",") : (focused?.include ?? ""),
     view === "needs-you",
+    view === "Agents" && !agentName,
   );
+  const filterRoom = (view === "Home" && !!space) || view === "Agents";
+  const same = (item: { space?: string | undefined }) => (item.space ?? "") === space;
+  const board = filterRoom
+    ? {
+        ...source,
+        data: {
+          ...source.data,
+          tasks: source.data.tasks.filter(same),
+          messages: source.data.messages.filter(same),
+          ...(source.data.activity ? { activity: source.data.activity.filter(same) } : {}),
+        },
+      }
+    : source;
   const identities = new Map(
-    board.data.tasks.flatMap((task) => task.workers.map((w) => [w.threadId, w.name] as const)),
+    source.data.tasks.flatMap((task) => task.workers.map((w) => [w.threadId, w.name] as const)),
   );
   const agentOf = (t: EnvironmentThreadShell) => {
     const name = identities.get(t.id);
@@ -160,7 +179,7 @@ export function RelayHome() {
     if (original) for (const worker of task.workers) messages.set(worker.messageId, original);
   }
   const boardThreads = new Set(
-    board.data.tasks.flatMap((task) => task.workers.map((w) => w.threadId)),
+    source.data.tasks.flatMap((task) => task.workers.map((w) => w.threadId)),
   );
   function newChat() {
     if (!current) {
@@ -197,7 +216,19 @@ export function RelayHome() {
         (t.latestRun || t.visibleItemCount || t.hasPendingUserInput || t.hasPendingApprovals),
     )
     .sort((a, b) => Date.parse(activityTime(b)) - Date.parse(activityTime(a)));
-  const swarm = swarmOverview(team.roster, threads, board.data.tasks, agentOf);
+  const combined = view === "Home" && !space;
+  const roster = combined ? team.allMembers : team.roster;
+  const names = new Set(roster.map((m) => m.name));
+  const localThreads = threads.filter((t) => {
+    const agent = agentOf(t);
+    return !agent || names.has(agent.name);
+  });
+  const swarm = swarmOverview(
+    roster,
+    localThreads,
+    combined ? source.data.tasks : source.data.tasks.filter(same),
+    agentOf,
+  );
   const matches = focused?.status
     ? swarm.members.flatMap((m) =>
         m.status === focused.status ? m.jobs.filter((j) => j.status === focused.status) : [],
@@ -217,6 +248,7 @@ export function RelayHome() {
     const agent = agentOf(t);
     if ((view === "Home" || view === "Agents") && (board.loading || boardThreads.has(t.id)))
       return false;
+    if (filterRoom && !localThreads.includes(t)) return false;
     if (focused && !matchingThreads.has(t.id)) return false;
     if (view === "Messages" && agent) return false;
     if ((view === "Home" || view === "Agents") && !agent) return false;
@@ -248,6 +280,8 @@ export function RelayHome() {
     )
       closePanel();
     if (next === "needs-you") markSeen(board.data.mentions);
+    if (next === "Agents" && !name) closePanel();
+    if (view === "Agents" && next === "Home" && !activeDesk?.visible) setDesk(null);
     setView(next);
     setFocus(null);
     setAgentName(name);
@@ -257,12 +291,18 @@ export function RelayHome() {
     setLimit(20);
     scroller.current?.scrollTo(0, 0);
   }
+  function switchRoom(id: string) {
+    chooseSpace(id);
+    setComposer(null);
+    show(view === "Agents" ? "Agents" : "Home");
+  }
   function selectProject(key: string) {
     if (key !== repo) {
       setDesk(null);
     }
     selectRelayProject(key);
-    show(view);
+    setComposer(null);
+    show("Home");
   }
   function assigned(key: string) {
     setComposer(null);
@@ -309,6 +349,13 @@ export function RelayHome() {
             <SidebarChromeHeader isElectron={isElectron} />
             <SidebarContent onClick={() => setOpenMobile(false)}>
               <div className="flex flex-col gap-0.5 px-(--sidebar-content-inset)">
+                <ProjectMenu
+                  projects={projects}
+                  current={current}
+                  threads={all}
+                  select={selectProject}
+                  manage={() => settings(repo)}
+                />
                 <SidebarMenuButton isActive={home} onClick={() => show("Home")}>
                   <House />
                   <T>Home</T>
@@ -422,8 +469,13 @@ export function RelayHome() {
                         ? gt`Notifications`
                         : labels[view]}
                   </h1>
-                  {home && current && (
-                    <StopSwarm project={current} threads={threads} data={board.data} />
+                  {(home || view === "Agents") && current && (
+                    <StopSwarm
+                      project={current}
+                      threads={threads}
+                      data={board.data}
+                      {...(filterRoom ? { space } : {})}
+                    />
                   )}
                   {view === "Messages" && !chatting && (
                     <Button
@@ -445,7 +497,7 @@ export function RelayHome() {
                         <span>{current.title}</span>
                         <ChevronDown size={13} />
                         <select
-                          aria-label={gt`Repository`}
+                          aria-label={gt`Project`}
                           value={repo}
                           onChange={(e) => selectProject(e.target.value)}
                         >
@@ -460,8 +512,9 @@ export function RelayHome() {
                     <Button
                       size={current ? "icon-sm" : "sm"}
                       variant="ghost"
-                      aria-label={gt`Add repository`}
-                      onClick={addRepository}
+                      aria-label={current ? gt`Manage project` : gt`New project`}
+                      title={current ? gt`Manage project` : gt`New project`}
+                      onClick={current ? () => settings(repo) : addRepository}
                     >
                       <Plus />
                       {!current && <T>Add repository</T>}
@@ -494,6 +547,14 @@ export function RelayHome() {
                     </div>
                   )}
                 </WorkspacePageHeader>
+                {current && (home || (view === "Agents" && !agentName)) && (
+                  <RoomsBar
+                    team={team}
+                    agents={!home}
+                    select={switchRoom}
+                    edit={(room) => edit({ room, repo })}
+                  />
+                )}
                 {searching && (
                   <div className="shrink-0 border-b border-border px-4">
                     <label className={styles["relay-search"]}>
@@ -550,11 +611,18 @@ export function RelayHome() {
                     </div>
                   ))}
                 <div hidden={!!chatting} className={styles["relay-timeline"]} ref={scroller}>
-                  <div className={styles["timeline-inner"]}>
+                  <div
+                    className={
+                      view === "Agents" && !agentName
+                        ? "mx-auto max-w-7xl"
+                        : styles["timeline-inner"]
+                    }
+                  >
                     <div hidden={!home}>
                       <NewTask
                         inline
-                        key={repo}
+                        key={repo + ":" + space}
+                        space={space}
                         initialProject={repo}
                         projects={projects}
                         assigned={assigned}
@@ -592,7 +660,7 @@ export function RelayHome() {
                                 ? questions
                                 : roots
                           }
-                          key={"board:" + repo}
+                          key={"board:" + repo + ":" + space}
                           saved={saved}
                           toggle={(key) =>
                             setSaved((prev) =>
@@ -611,8 +679,18 @@ export function RelayHome() {
                       )}
                     {view === "Agents" && current && (
                       <AgentDirectory
-                        key={"agents:" + repo}
+                        key={"agents:" + repo + ":" + space}
+                        space={space}
                         repo={repo}
+                        project={current}
+                        board={board.data}
+                        boardError={board.error}
+                        more={() => setLimit(limit + 20)}
+                        show={reveal}
+                        home={(root) => {
+                          show("Home");
+                          if (root) setFocus({ repo, title: gt`Conversation`, include: root });
+                        }}
                         swarm={swarm}
                         profileName={agentName}
                         mention={setComposer}
@@ -715,7 +793,13 @@ export function RelayHome() {
                     mentions={alerts.length}
                     notifications={() => show("needs-you")}
                     mention={setComposer}
-                    profile={(name) => show("Agents", name)}
+                    profile={(name) => {
+                      chooseSpace(
+                        team.rooms.find((r) => r.profiles.some((p) => p.name === name))?.id ??
+                          space,
+                      );
+                      show("Agents", name);
+                    }}
                     update={team.update}
                     focus={(title, include, status) => {
                       show("Home");
@@ -730,6 +814,32 @@ export function RelayHome() {
                 </aside>
               )}
             </div>
+            {current && manage === repo && (
+              <ProjectSettings
+                key={repo}
+                project={current}
+                close={() => settings("")}
+                newSwarm={() => {
+                  settings("");
+                  show("Agents");
+                  edit({ repo, room: null });
+                }}
+                solo={() => {
+                  settings("");
+                  newChat();
+                  setView("Messages");
+                }}
+              />
+            )}
+            {current && editor?.repo === repo && (
+              <RoomEditor
+                project={current}
+                room={editor.room}
+                team={team}
+                select={switchRoom}
+                close={() => edit(null)}
+              />
+            )}
             {apps && machine && (
               <ConnectedApps
                 environmentId={machine}
@@ -745,6 +855,7 @@ export function RelayHome() {
                     ? { initialText: composer.text, initialChoices: composer.choices }
                     : { initialAgent: composer })}
                 initialProject={repo}
+                space={space}
                 projects={projects}
                 close={() => setComposer(null)}
                 assigned={assigned}

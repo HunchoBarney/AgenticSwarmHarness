@@ -44,10 +44,10 @@ type Actions = {
 };
 type Message = Snapshot["messages"][number];
 
-export function StopSwarm({ project, data, threads }: Base) {
+export function StopSwarm({ project, data, threads, space }: Base & { space?: string }) {
   const gt = useGT();
   const discussions = useDiscussions().filter(
-    (d) => d.environmentId === project.environmentId && d.projectId === project.id,
+    (d) => !space && d.environmentId === project.environmentId && d.projectId === project.id,
   );
   const interrupt = useInterrupt();
   const running = new Map<ThreadId, Worker | undefined>();
@@ -64,7 +64,7 @@ export function StopSwarm({ project, data, threads }: Base) {
       size="sm"
       variant="destructive"
       onClick={() => {
-        void stopBoard(projectKey(project), {}).catch(() =>
+        void stopBoard(projectKey(project), space === undefined ? {} : { space }).catch(() =>
           toastManager.add({ type: "error", title: gt`SwarmChat unavailable` }),
         );
         for (const d of discussions) stopDiscussion(d.messageId);
@@ -73,7 +73,9 @@ export function StopSwarm({ project, data, threads }: Base) {
       }}
     >
       <Square />
-      <T>Stop swarm</T>
+      {space === undefined && data.tasks.some((t) => !!t.space)
+        ? gt`Stop all swarms`
+        : gt`Stop swarm`}
       {!!running.size && <span>({running.size})</span>}
     </Button>
   );
@@ -89,7 +91,9 @@ function PublicMessage({
   open: Actions["open"];
 }) {
   const gt = useGT();
-  const agent = use(TeamContext).history.find((a) => a.name === message.author);
+  const team = use(TeamContext);
+  const label = team.rooms.find((r) => r.id === message.space)?.name;
+  const agent = team.history.find((a) => a.name === message.author);
   const screenshot = thread && !message.human ? localScreenshot(message.text, thread.id) : null;
   const image = useAssetUrlState(thread?.environmentId ?? null, screenshot?.image ?? null);
   const dialog = useRef<HTMLDialogElement>(null);
@@ -106,6 +110,7 @@ function PublicMessage({
       <div className="min-w-0 flex-1">
         <header>
           <strong>{name}</strong>
+          {message.space && label && <span className="truncate">{label}</span>}
           {agent && <span>@{agent.handle}</span>}· <PostTime timestamp={message.at} />
           {message.seen.length > 0 && (
             <span className="min-w-0 truncate text-xs">{gt`Seen by ${{ names: message.seen.join(", ") }}`}</span>
@@ -152,6 +157,7 @@ function PublicMessage({
 }
 
 function Topic({
+  repositories,
   project,
   threads,
   workers,
@@ -167,6 +173,7 @@ function Topic({
     workers: readonly Worker[];
     lead: string | undefined;
     directCount: number;
+    repositories: readonly string[] | undefined;
     messages: Message[];
   }) {
   const gt = useGT();
@@ -177,9 +184,11 @@ function Topic({
   const [hidden, hide] = useState(() => (messages.length > 30 ? messages.length - 21 : 0));
   const [writing, write] = useState<string | null>(null);
   const [usage, showUsage] = useState(false);
+  const [expandedTeam, expandTeam] = useState(false);
+  const byId = new Map(threads.map((t) => [t.id, t]));
   const peers = workers.map((worker) => ({
     worker,
-    thread: threads.find((t) => t.id === worker.threadId),
+    thread: byId.get(worker.threadId),
   }));
   const active = peers.filter(
     ({ worker, thread }) => isStarting(worker) || (thread && isActive(thread)),
@@ -230,15 +239,18 @@ function Topic({
           )}
           {i === 0 && (
             <div className="ms-10 -mt-3 mb-3 flex flex-wrap gap-x-4 gap-y-1">
-              {peers.map(({ worker, thread }) => {
+              {(expandedTeam ? peers : peers.slice(0, 8)).map(({ worker, thread }) => {
                 const { name } = worker;
-                const state = isStarting(worker)
-                  ? "working"
-                  : worker.state === "failed"
-                    ? "failed"
-                    : thread
-                      ? feedStatus(thread)
-                      : "stopped";
+                const state =
+                  worker.state === "queued"
+                    ? "waiting"
+                    : isStarting(worker)
+                      ? "working"
+                      : worker.state === "failed"
+                        ? "failed"
+                        : thread
+                          ? feedStatus(thread)
+                          : "stopped";
                 return (
                   <div key={worker.threadId} className="inline-flex min-w-0 items-center text-xs">
                     <button
@@ -262,7 +274,7 @@ function Topic({
                             : "text-muted-foreground"
                         }
                       >
-                        {labels[state]}
+                        {worker.state === "queued" ? gt`Queued` : labels[state]}
                       </span>
                     </button>
                     {thread && (
@@ -308,6 +320,16 @@ function Topic({
                   </div>
                 );
               })}
+              {peers.length > 8 && (
+                <Button
+                  size="xs"
+                  variant="ghost"
+                  aria-expanded={expandedTeam}
+                  onClick={() => expandTeam(!expandedTeam)}
+                >
+                  {expandedTeam ? gt`Show less` : gt`Show all`} · {peers.length}
+                </Button>
+              )}
               {directCount > 0 && (
                 <span className="inline-flex items-center text-xs text-muted-foreground">{gt`Agent DMs · ${{ count: directCount }}`}</span>
               )}
@@ -375,6 +397,8 @@ function Topic({
             }
             reply={{
               root,
+              ...(messages[0]!.space ? { space: messages[0]!.space } : {}),
+              ...(repositories ? { repositories } : {}),
               parent: writing,
               ...(retry ? { target: retry } : {}),
               peers: peers.filter((p) => p.thread).map((p) => p.worker),
@@ -440,6 +464,7 @@ export function BoardFeed({
             return null;
           return (
             <Topic
+              repositories={data.tasks.find((t) => t.root === root && t.repositories)?.repositories}
               key={root}
               {...props}
               messages={messages}

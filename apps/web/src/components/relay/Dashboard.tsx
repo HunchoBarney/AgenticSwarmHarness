@@ -7,7 +7,7 @@ import { scopeThreadRef } from "@t3tools/client-runtime/environment";
 import { readComposerDraftPrompt, useComposerDraftStore } from "../../composerDraftStore";
 import { RelayThread } from "./RelayThread";
 import { PullRequestGlyph } from "../pullRequest/pullRequestIcons";
-import { lazy, Suspense } from "react";
+import { lazy, Suspense, useState } from "react";
 import { T, useGT } from "gt-react";
 import {
   FileCode2,
@@ -31,7 +31,7 @@ import { workingTreeStatusRevision } from "@t3tools/client-runtime/state/revisio
 import { useEnvironmentQuery } from "../../state/query";
 import { vcsEnvironment } from "../../state/vcs";
 import { reviewEnvironment } from "../../state/review";
-import { useFilesystemReadAccess } from "../../state/filesystem";
+import { filesystemEnvironment, useFilesystemReadAccess } from "../../state/filesystem";
 import { useProjectFileQuery } from "../files/projectFilesQueryState";
 import { SwarmOverview, type SwarmProps } from "./SwarmOverview";
 import { Button } from "../ui/button";
@@ -267,8 +267,27 @@ export function Dashboard(props: Props) {
   const { project, panel, threads, show, close, ask } = props;
   const gt = useGT();
   const target = threads.find((t) => t.id === panel.thread);
-  const cwd = target?.worktreePath ?? project.workspaceRoot;
   const environmentId = project.environmentId;
+  const base = target?.worktreePath ?? project.workspaceRoot;
+  const [selection, pick] = useState<{ base: string; path: string }>();
+  const worktrees = useEnvironmentQuery(
+    target?.worktreePath && project.trackedFolders?.length
+      ? filesystemEnvironment.taskFolder({
+          environmentId,
+          input: { worktreePath: target.worktreePath },
+        })
+      : null,
+  );
+  const choices = target?.worktreePath
+    ? (worktrees.data?.taskFolder?.repositories ?? []).map((r) => ({
+        name: r.name,
+        path: r.worktreePath,
+      }))
+    : (project.trackedFolders ?? []);
+  const cwd =
+    selection?.base === base && choices.some((r) => r.path === selection.path)
+      ? selection.path
+      : base;
   const status = useEnvironmentQuery(
     vcsEnvironment.status({ environmentId, input: { cwd, omitWorkingTreeFiles: false } }),
   );
@@ -349,6 +368,27 @@ export function Dashboard(props: Props) {
           <PanelRightClose />
         </Button>
       </nav>
+      {choices.length > 0 && panel.tab !== "thread" && (
+        <div className="flex items-center gap-1 border-b px-3 py-1.5 text-xs text-muted-foreground">
+          <GitBranch size={13} />
+          <select
+            className="min-w-0 flex-1 cursor-pointer bg-background text-foreground"
+            aria-label={gt`Working folder`}
+            value={cwd}
+            onChange={(e) => {
+              pick({ base, path: e.target.value });
+              show({ tab: panel.tab, thread: panel.thread });
+            }}
+          >
+            <option value={base}>{project.title}</option>
+            {choices.map((folder) => (
+              <option key={folder.path} value={folder.path}>
+                {folder.name} · {folder.path}
+              </option>
+            ))}
+          </select>
+        </div>
+      )}
       {target?.worktreePath && (
         <div className="flex shrink-0 items-center gap-1 border-b border-border px-3 py-2 text-xs text-muted-foreground">
           <GitBranch size={14} />

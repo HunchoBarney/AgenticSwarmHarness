@@ -90,6 +90,11 @@ def check_team():
         assert mail["threadId"] == "Rowan-1" and mail["direct"] and "Maya" in mail["text"]
         assert "private detail" not in json.dumps(mail)
         assert "private detail" not in json.dumps(board("read"))
+        assert "activity" not in board("read")
+        graph = board("read", activity=True)
+        assert "private detail" not in json.dumps(graph)
+        pair, = [event for event in graph["activity"] if event["kind"] == "dm"]
+        assert (pair["from"], pair["to"], pair["root"]) == ("Maya", "Rowan", team["root"])
         assert "private detail" not in cli("Rowan", "home", other["root"])
         assert "private detail" not in cli("Pixel", "home", team["root"])
         return mail
@@ -109,6 +114,8 @@ def check_team():
     cli("Rowan", "dm", post, "maya", "Tested")
     back, = board("inbox")
     assert back["threadId"] == "Maya-1" and back["direct"]
+    assert board("check", delivery=back["delivery"], wake=True, parallel=1) == "busy"
+    assert board("check", delivery=back["delivery"], wake=True, parallel=16) is True
     board("ack", delivery=back["delivery"], status="wake")
     key = "peer-" + back["delivery"]
     board("update", key=key, messageId=back["delivery"], source="reply", text="should stay private")
@@ -152,6 +159,80 @@ def check_team():
     print("PASS lead plan, scoped native worker DMs, restart, stop, bounded wakes and one lead review")
 
 
+def check_scale():
+    def board(op, **values):
+        return call(op, repo="scale", **values)
+    def admit(*who, key="many"):
+        return board("admit", key=key, parallel=2, cancelled=[],
+                     pending=["message-" + name for name in who])
+    if round_number == 2:
+        tasks = board("read")["tasks"]
+        assert tasks[-1]["workers"][0]["state"] == "stopped"
+        print("PASS shared queue, verified plan, live join, cancellation and restart")
+        return
+    lead, second, third, fourth, other = [dict(w, state="queued") for w in workers[:5]]
+    team = board("post", text="One shared assignment", key="many", lead=lead["name"],
+                 workers=[lead, second, third])
+    assert admit(*members[:3]) == {lead["messageId"]: "starting"}
+    board("state", key="many", messageId=lead["messageId"], state="running")
+    assert not admit(*members[1:3])
+    path = Path(home) / "Library/Application Support/Relay/SwarmChat" / team["folder"]
+    subprocess.check_call([str(path / lead["name"].lower() / "swarmchat"), "plan",
+                           team["id"], "Split work"], env=env, stdout=subprocess.DEVNULL)
+    assert admit(*members[1:3]) == {second["messageId"]: "starting"}
+    before = board("read")["messages"]
+    assert board("extend", key="many", workers=[fourth]) == team
+    assert board("read")["messages"] == before
+    board("post", text="Second assignment", key="other", workers=[other])
+    assert not admit(other["name"], key="other")
+    assert board("admit", key="many", parallel=2, pending=[third["messageId"]],
+                 cancelled=[third["messageId"]]) == {third["messageId"]: "stopped"}
+    board("state", key="many", messageId=second["messageId"], state="completed")
+    assert admit(*members[2:4]) == {third["messageId"]: "stopped", fourth["messageId"]: "starting"}
+    rejected = subprocess.run([str(path / lead["name"].lower() / "swarmchat"), "dm",
+                               team["id"], third["name"], "Stopped"], env=env,
+                              capture_output=True, timeout=15)
+    assert rejected.returncode != 0
+    brief = subprocess.check_output([str(path / fourth["name"].lower() / "swarmchat"), "brief",
+                                     team["id"]], env=env, text=True)
+    assert "One shared assignment" in brief and "Split work" in brief
+    board("stop", root=team["root"])
+
+
+def check_rooms():
+    engineering, research = "a"*32, "b"*32
+    spaces = [{"id": "", "agents": ["Pixel"]},
+              {"id": engineering, "agents": ["Aria", "Milo"], "parallel": 2},
+              {"id": research, "agents": ["Jade"], "parallel": 1}]
+    def board(op, **kwargs):
+        return call(op, repo="multi", spaces=spaces, **kwargs)
+    one = board("post", space=engineering, key="task-a", text="Inspect checkout", workers=[
+        {"name": "Aria", "threadId": "a", "messageId": "one", "state": "running"},
+        {"name": "Milo", "threadId": "b", "messageId": "two", "state": "running"}],
+        repositories=["/repos/web", "/repos/api"])
+    two = board("post", space=research, key="task-b", text="Research payments", workers=[
+        {"name": "Jade", "threadId": "c", "messageId": "three", "state": "running"}])
+    assert one["folder"] != two["folder"]
+    result = board("read", activity=True)
+    assert {m["space"] for m in result["messages"]} == {engineering, research}
+    if round_number == 1:
+        board("post", key="follow", space=engineering, root=one["root"],
+              text="Also check payments", workers=[])
+        board("update", key="task-b", source="first", text="Research complete", messageId="three")
+        board("stop", space=engineering)
+        assert [w["threadId"] for w in board("recover") if w["state"]=="running"] == ["c"]
+        assert not board("recall", space=engineering, roots=[two["root"]],text="research")
+        board("state", key="task-b",messageId="three",state="completed")
+    view = board("read", activity=True)
+    assert board("read", revision=view["revision"]) is None
+    assert len(view["messages"]) == 4
+    assert all(m["space"]==engineering for m in view["messages"] if m["root"]==one["root"])
+    assert next(task for task in view["tasks"] if task["key"]=="task-a")["repositories"]==["/repos/web","/repos/api"]
+    assert not call("read", repo="different-project", spaces=spaces)["messages"]
+    assert not any(m["root"]==two["root"] for m in board("read",query="checkout",limit=1)["messages"] if m["space"]==engineering)
+    print("PASS project and swarm isolation, aggregate, reply, stop, saved repositories and history")
+
+
 with tempfile.TemporaryDirectory() as home:
     env = dict(os.environ, HOME=home)
     for round_number in (1, 2):
@@ -163,6 +244,10 @@ with tempfile.TemporaryDirectory() as home:
             return json.loads(proc.stdout.readline())["value"]
 
         try:
+            page = call("map")
+            upstream = (host.parent / "swarmchat/page/app.js").read_text(encoding="utf-8")
+            assert upstream[upstream.index("function layoutWorker()"):upstream.index("// An agent picked on the map:")] in page
+            assert "function boot(" not in page and "fetch(" not in page and "localStorage" not in page
             topic = call("post", key="first", text="Test case", workers=workers)
             def expect_notification():
                 assert select.select([proc.stderr], [], [], 5)[0], "No native notification"
@@ -245,6 +330,8 @@ with tempfile.TemporaryDirectory() as home:
                 assert first["messages"][0]["id"] == topic["root"]
                 assert call("read", query="Test 0", limit=20)["messages"][0]["text"] == "Test 0"
                 assert call("read", revision=first["revision"]) is None
+            check_scale()
+            check_rooms()
         finally:
             proc.stdin.close()
             assert proc.wait(timeout=15) == 0

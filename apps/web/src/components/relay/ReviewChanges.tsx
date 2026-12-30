@@ -11,19 +11,94 @@ import { useOrchestrationCommand } from "../../state/use-orchestration-command";
 import { newMessageId, newThreadId } from "../../lib/utils";
 import { Button } from "../ui/button";
 import { Checkbox } from "../ui/checkbox";
+import { filesystemEnvironment } from "../../state/filesystem";
+import { useAtomQueryRunner } from "../../state/use-atom-query-runner";
 import { reviewChanges } from "./Swarm";
 
-export function ReviewChanges({
-  project,
-  root,
-  threads,
-  open,
-}: {
+type ReviewProps = {
   project: EnvironmentProject;
   root: string;
   threads: readonly EnvironmentThreadShell[];
   open: (id: ThreadId) => void;
-}) {
+};
+type Checkout = { path: string; paths: string[]; name: string };
+export function ReviewChanges(props: ReviewProps) {
+  const { project, threads } = props;
+  const lookup = useAtomQueryRunner(filesystemEnvironment.taskFolder);
+  const [list, show] = useState<Checkout[]>();
+  const [busy, checking] = useState(false);
+  const [error, setError] = useState(false);
+  const gt = useGT();
+  if (!project.trackedFolders?.length) return <ReviewRepository {...props} />;
+  async function inspect() {
+    checking(true);
+    setError(false);
+    try {
+      const repos = new Map<string, Checkout>();
+      for (const thread of threads) {
+        const worktreePath = thread.worktreePath;
+        if (!worktreePath) continue;
+        const query = await lookup({
+          environmentId: project.environmentId,
+          input: { worktreePath },
+        });
+        if (query._tag === "Failure") {
+          checking(false);
+          setError(true);
+          return;
+        }
+        const folder = query.value.taskFolder;
+        const add = (path: string, name: string, checkout: string) => {
+          const row = repos.get(path) ?? { path, name, paths: [] };
+          row.paths.push(checkout);
+          repos.set(path, row);
+        };
+        if (!folder || folder.projectIsWorktree)
+          add(project.workspaceRoot, project.title, worktreePath);
+        for (const repository of folder?.repositories ?? [])
+          add(repository.repositoryPath, repository.name, repository.worktreePath);
+      }
+      if (!repos.size) setError(true);
+      else show([...repos.values()]);
+    } catch {
+      setError(true);
+    }
+    checking(false);
+  }
+  return (
+    <div className="mt-2 text-xs">
+      <Button
+        size="sm"
+        className="ms-10"
+        variant="outline"
+        disabled={busy}
+        onClick={() => (list ? show(undefined) : void inspect())}
+      >
+        {list ? gt`Close` : gt`Review combined changes`}
+      </Button>
+      {error && (
+        <p role="alert" className="ms-10">
+          <T>Could not check the local worktrees.</T>
+        </p>
+      )}
+      {list?.map((repository) => (
+        <div className="mt-2 border-t pt-2" key={repository.path}>
+          <div className="ms-10 truncate font-medium" aria-description={repository.path}>
+            {repository.name} · {repository.path}
+          </div>
+          <ReviewRepository {...props} repository={repository} />
+        </div>
+      ))}
+    </div>
+  );
+}
+function ReviewRepository({
+  project,
+  root,
+  threads,
+  open,
+  repository,
+}: ReviewProps & { repository?: Checkout }) {
   const gt = useGT();
   const [result, setResult] = useState<Awaited<ReturnType<typeof reviewChanges>>>();
   const [error, setError] = useState("");
@@ -35,7 +110,14 @@ export function ReviewChanges({
     setBusy(true);
     setError("");
     try {
-      const response = await reviewChanges(project, root, threads, action, result?.commit);
+      const response = await reviewChanges(
+        project,
+        root,
+        threads,
+        action,
+        result?.commit,
+        repository,
+      );
       if (response.error) setError(response.error);
       else {
         setResult(response);
@@ -122,14 +204,16 @@ export function ReviewChanges({
             </Button>
           ) : (
             <>
-              <Button
-                size="sm"
-                variant="outline"
-                disabled={busy}
-                onClick={() => (checking ? open(checking) : void test())}
-              >
-                {checking ? <T>View verification</T> : <T>Run tests in a new worktree</T>}
-              </Button>
+              {(!repository || repository.path === project.workspaceRoot) && (
+                <Button
+                  size="sm"
+                  variant="outline"
+                  disabled={busy}
+                  onClick={() => (checking ? open(checking) : void test())}
+                >
+                  {checking ? <T>View verification</T> : <T>Run tests in a new worktree</T>}
+                </Button>
+              )}
               <label className="flex items-center gap-2">
                 <Checkbox checked={verified} onCheckedChange={(value) => verify(value === true)} />
                 <T>I reviewed the changes and test results</T>

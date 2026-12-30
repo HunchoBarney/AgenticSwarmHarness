@@ -165,7 +165,14 @@ export function SwarmOverview(props: Props) {
     mentions,
     notifications,
   } = props;
-  const { members, objectives } = swarm;
+  const { objectives } = swarm;
+  const members = swarm.members.filter((m) => !m.agent.retired || m.status !== "paused");
+  const preview =
+    members.length <= 64
+      ? members
+      : [...members]
+          .sort((a, b) => statuses.indexOf(a.status) - statuses.indexOf(b.status))
+          .slice(0, 64);
   const gt = useGT();
   const labels = useRelayLabels();
   const interrupt = useInterrupt();
@@ -203,10 +210,15 @@ export function SwarmOverview(props: Props) {
           </Button>
         </div>
         <div className="grid grid-cols-8 gap-y-1" role="group" aria-label={gt`Agent activity`}>
-          {members.map((member) => (
+          {preview.map((member) => (
             <AgentCell key={member.agent.name} member={member} actions={props} stop={stop} />
           ))}
         </div>
+        {members.length > preview.length && (
+          <Button size="xs" variant="ghost" onClick={allAgents}>
+            {gt`Show all`} · {members.length}
+          </Button>
+        )}
         <div className="mt-2 flex flex-wrap items-center gap-x-3 gap-y-1">
           {statuses.map((status) => {
             const rows = members.filter((m) => m.status === status);

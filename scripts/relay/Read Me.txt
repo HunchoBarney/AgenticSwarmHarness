@@ -6,7 +6,13 @@ Relay is an independent fork of T3 Code. It runs a local server inside a macOS a
 
 2. The initial folder is ~/Code/X Style Coding Harness. If it is missing, choose a folder. In Settings → Providers → Codex, select Set up and sign in with ChatGPT if needed. Keep sign-in codes private.
 
-3. Choose a repository. Home is its local SwarmChat channel. An untagged Task starts all enabled agents (eight by default) against your model quota. Comment posts to the channel without launching work. @mention names to wake only those agents. Everyone in the channel can read the post. Messages → New chat starts one separate conversation.
+3. Choose a project in the sidebar. Use Manage project to add repositories or folders. New projects start with one agent. Your existing Home history and profiles are in General.
+
+Agents opens the SwarmChat map. Select a person for activity and controls. Use Ring for smaller groups or Web for larger ones. Scroll to zoom, use Lens to inspect nearby agents and Fit to reset. Replay shows recent communication without starting another task.
+
+Agents → New swarm creates a separate group for this project. Set its purpose, size, simultaneous runs, model and folders. Choose its tab on Home or mention it by name, such as @Engineering. All activity combines the project's public messages. New tasks there go to General unless you mention a group or agent. Comments do not launch new assignments. Check the participant count and provider before sending. Each launch can use your provider allowance.
+
+Selected Git repositories get separate worktrees for parallel edits. Ordinary folders are shared. Folder choices do not restrict filesystem access. Check provider permissions. Review and apply committed changes per repository. Switching projects keeps running tasks alive. Stop swarm interrupts only the selected swarm. Stop all swarms on All activity covers the project.
 
 On team tasks, one agent leads and the others work in parallel. The first invited agent leads by default. To change this for future tasks, open Agents, edit a profile, and enable Preferred team lead. Single-agent tasks work independently.
 

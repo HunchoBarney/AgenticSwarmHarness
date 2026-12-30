@@ -12,6 +12,8 @@ import {
   relayAgents,
   relayPost,
   boardRecipients,
+  resolveSwarmAddress,
+  scaleRoster,
   boardLead,
   soloTurn,
   taskTitle,
@@ -47,6 +49,27 @@ function message(role: "assistant" | "user", text: string): OrchestrationV2Conve
   };
 }
 describe("Relay tasks", () => {
+  it("scales to a total and restores retired identities without unpausing explicit holds", () => {
+    const roster = relayPeers.map(({ name }) => ({ name, instructions: name, paused: false }));
+    const expanded = scaleRoster([...roster, { name: "ARIA", instructions: "", paused: true }], 64);
+    expect(expanded.filter((p) => !p.paused)).toHaveLength(64);
+    expect(new Set(expanded.map((p) => p.name.toLowerCase())).size).toBe(65);
+    const smaller = scaleRoster(expanded, 2, "Nora", ["Scout"]);
+    expect(smaller.filter((p) => !p.paused).map((p) => p.name)).toEqual(["Scout", "Nora"]);
+    expect(scaleRoster(smaller, 64)).toEqual(expanded);
+    const large = scaleRoster(smaller, 256);
+    expect(large.filter((p) => !p.paused)).toHaveLength(256);
+    expect(new Set(large.map((p) => p.name.toLowerCase())).size).toBe(257);
+    expect(() => scaleRoster(smaller, 257)).toThrow();
+  });
+  it("limits new tasks, keeps existing participants first and honors explicit mentions", () => {
+    expect(boardRecipients("Fix it", relayPeers, 2, "Nora")).toEqual(["Nora", "Pixel"]);
+    expect(boardRecipients("Fix it", relayPeers, 2, "Nora", ["Atlas", "Maya"])).toEqual([
+      "Atlas",
+      "Maya",
+    ]);
+    expect(boardRecipients("@Maya @Ethan", relayPeers, 1, "Nora")).toEqual(["Maya", "Ethan"]);
+  });
   it("keeps the agent identity across title serialization and leaves existing tasks alone", () => {
     for (const agent of relayAgents)
       expect(assignedAgent(taskTitle(agent, "Test checkout"))).toBe(agent);
@@ -486,4 +509,41 @@ describe("Relay swarm overview", () => {
     expect(summary.members[5]?.status).toBe("failed");
     expect(summary.objectives[0]?.jobs.map((j) => j.status)).toEqual(["working", "failed"]);
   });
+});
+
+it("routes mentions to a single project room and pins replies to the original room", () => {
+  const rooms = [
+    { id: "", name: "Home", members: relayAgents.slice(0, 1) },
+    { id: "web", name: "Product team", members: relayAgents.slice(1, 3) },
+    { id: "mkt", name: "Marketing", members: relayAgents.slice(3, 6) },
+  ];
+  const route = (text: string, locked = false) => resolveSwarmAddress(text, rooms, "web", locked);
+  expect(route("Run tests").id).toBe("web");
+  expect(route("@Marketing new launch").id).toBe("mkt");
+  expect(route("@Maya new launch").id).toBe("mkt");
+  expect(route("`@Marketing` check @product_team").id).toBe("web");
+  expect(route("@Maya reply", true).conflict).toBe(true);
+  expect(route("@Atlas @Marketing launch").conflict).toBe(true);
+  expect(
+    boardRecipients("@product_team check", rooms[1]!.members, 2, undefined, [], "product_team"),
+  ).toEqual(["Atlas", "Scout"]);
+  expect(
+    boardRecipients(
+      "@product_team @Scout check",
+      rooms[1]!.members,
+      2,
+      undefined,
+      [],
+      "product_team",
+    ),
+  ).toEqual(["Scout"]);
+  const first = scaleRoster([], 64);
+  const other = scaleRoster(
+    [],
+    64,
+    undefined,
+    [],
+    first.map((p) => p.name),
+  );
+  expect(new Set([...first, ...other].map((p) => p.name)).size).toBe(128);
 });

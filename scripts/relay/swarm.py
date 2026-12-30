@@ -61,7 +61,19 @@ class Home:
         for key, task in read_json(str(self.folder / "links.json"), {}).items():
             self.db.execute("INSERT OR IGNORE INTO tasks VALUES (?,?)", (key, json.dumps(task)))
         self.links = {k: json.loads(v) for k, v in self.db.execute("SELECT * FROM tasks ORDER BY rowid")}
+        if "at" not in {row[1] for row in self.db.execute("PRAGMA table_info(directs)")}:
+            self.db.execute("ALTER TABLE directs ADD COLUMN at TEXT")
+        # A queued launch belongs to the requesting window. Never replay a paid
+        # turn after restart when its checkout and attachments are no longer held.
+        for task in self.links.values():
+            if any(w.get("state") == "queued" for w in task["workers"]):
+                for w in task["workers"]:
+                    if w.get("state") == "queued":
+                        w["state"] = "stopped"
+                        self.stop_seat(w, task)
+                self.save(task)
         self.roster = None
+        self.wake_slots = {}
         self.rows = {}
         self.roots = {}
         self.version = 0
@@ -159,10 +171,37 @@ class Home:
                     "seen": [self.store.display(u) for u in m.get("reactions", {}).get("👀", [])]}
             self.version = chat.seq
 
-    def snapshot(self, req):
+    def activity(self):
+        # Only the Agents tab asks for these events. Never copy DM contents,
+        # read positions or text from private T3 threads into the graph.
+        events = []
+        for msg in list(self.rows.values())[-500:]:
+            parent = self.rows.get(msg["parent"])
+            target = parent["author"] if parent else "home"
+            kind = "reply" if parent else "post"
+            if target in (msg["author"], "Karan"):
+                target, kind = "home", "post"
+            events.append(dict(id=msg["id"], root=msg["root"], at=msg["at"], kind=kind,
+                               to=target, **{"from": msg["author"]}))
+            for name in set(msg["mentions"]):
+                recipient = self.store.display(name)
+                if recipient not in (msg["author"], target, "Karan"):
+                    events.append(dict(id=msg["id"] + "/" + name, root=msg["root"], at=msg["at"],
+                                       kind="mention", to=recipient, **{"from": msg["author"]}))
+        for msg, post, sender, recipient, at in self.db.execute(
+                "SELECT msg,post,sender,recipient,at FROM directs WHERE at IS NOT NULL ORDER BY rowid DESC LIMIT 500"):
+            if post in self.rows:
+                events.append(dict(id=msg, root=self.rows[post]["root"], at=at, kind="dm",
+                                   to=self.store.display(recipient), **{"from": self.store.display(sender)}))
+        return sorted(events, key=lambda e: e["at"])[-500:]
+
+    def revision(self):
         self.collect()
-        revision = f"{self.store.feed.id}/{self.version}/{self.db.total_changes}/" + str(
+        return f"{self.store.feed.id}/{self.version}/{self.db.total_changes}/" + str(
             self.db.execute("PRAGMA data_version").fetchone()[0])
+
+    def snapshot(self, req):
+        revision = self.revision()
         if req.get("revision") == revision:
             return None
         rows = list(self.rows.values())
@@ -189,6 +228,7 @@ class Home:
                           workers=[{k: v for k, v in w.items() if k != "sent"}
                           for w in t["workers"]]) for t in self.links.values() if t["workers"]],
                 "revision": revision, "more": more,
+                **({"activity": self.activity()} if req.get("activity") else {}),
                 "mentions": [m["id"] for m in self.rows.values() if HUMAN in m["mentions"]]}
 
     def publish(self, source, name, text, parent, match_after=None):
@@ -235,7 +275,7 @@ class Home:
         # through T3. Reading the message itself needs the recipient's login.
         for thread, pos, stopped, wakes, batches in cursors:
             task, w = latest[thread]
-            if stopped or w["name"] not in self.roster or w.get("state") in INACTIVE or w.get("state") == "stopping":
+            if stopped or w["name"] not in self.roster or w.get("state") in INACTIVE or w.get("state") in ("stopping", "queued"):
                 continue
             pending = self.db.execute("SELECT body FROM inbox WHERE thread=?", (thread,)).fetchone()
             if pending:
@@ -354,9 +394,107 @@ class Home:
             raise
         return True
 
+    def stop_seat(self, worker, task):
+        # A new assignment can reuse this thread before the old queue drains.
+        self.db.execute("UPDATE cursors SET stopped=1 WHERE thread IN "
+                        "(SELECT thread FROM seats WHERE thread=? AND post=?)",
+                        (worker["threadId"], task["id"]))
+
+    def capacity(self, req, latest):
+        # A peer wake also starts a turn. Hold its place between the check and
+        # the T3 acknowledgement, and release abandoned reservations.
+        now = time.monotonic()
+        self.wake_slots = {key: expiry for key, expiry in self.wake_slots.items()
+                           if expiry > now and self.db.execute("SELECT 1 FROM inbox WHERE id=?", (key,)).fetchone()}
+        busy = {"running", "starting", "stopping", "steered"}
+        return min(max(1, min(64, int(req["parallel"]))), req.get("remaining", 64)) - len(self.wake_slots) - sum(
+            w.get("state") in busy for _, w in latest.values())
+
+    def admit(self, req):
+        # Serialized by the host pipe. One shared limit for new Home launches
+        # in this repository, even when two tasks are posted at once.
+        task = self.links[req["key"]]
+        latest = self.latest()
+        capacity = self.capacity(req, latest)
+        pending = set(req["pending"])
+        cancelled = set(req["cancelled"])
+        lead = task.get("lead")
+        captain = next((w for w in task["workers"] if w["name"] == lead), None)
+        plan = self.db.execute("SELECT plan FROM teams WHERE post=?", (task["id"],)).fetchone()
+        ready = not lead or bool(plan and plan[0])
+        result = {}
+        for worker in task["workers"]:
+            mid = worker["messageId"]
+            if mid not in pending:
+                continue
+            if worker.get("state") != "queued":
+                result[mid] = "stopped"
+                continue
+            if (mid in cancelled or latest[worker["threadId"]][1] is not worker
+                    or worker["name"] not in req["agents"]):
+                worker["state"] = "stopped"
+            elif worker is not captain and not ready:
+                if not captain or captain.get("state") not in TERMINAL:
+                    continue
+                worker["state"] = "failed"
+            elif capacity > 0:
+                worker["state"] = "starting"
+                capacity -= 1
+            else:
+                continue
+            if worker["state"] in TERMINAL:
+                self.stop_seat(worker, task)
+            result[mid] = worker["state"]
+        if result:
+            self.save(task)
+        return result
+
+    def extend(self, req):
+        # Extend one verified assignment in place. Do not republish Karan's
+        # request or replace any existing participant's inbox, cursor or run.
+        task = self.links[req["key"]]
+        extra = req["workers"]
+        workers = task["workers"] + extra
+        latest = self.latest()
+        post = task["id"]
+        names = {w["name"] for w in workers}
+        if (task["key"].startswith("peer-") or not task.get("lead") or not extra or
+                len(workers) > 256 or len(names) != len(workers) or
+                len({w["threadId"] for w in workers}) != len(workers) or
+                len({w["messageId"] for w in workers}) != len(workers) or
+                any(w["name"] not in req["agents"] or w["threadId"] in latest
+                    or w["state"] != "queued" for w in extra) or
+                any(latest[w["threadId"]][0]["id"] != post for w in task["workers"]) or
+                not any(t["id"] == post and w.get("state") in ("queued", "starting", "running", "steered")
+                        for t, w in latest.values()) or
+                not self.db.execute("SELECT 1 FROM teams WHERE post=? AND NOT reviewed", (post,)).fetchone()):
+            raise ValueError("Only a current team assignment can be expanded")
+        updated = dict(task, workers=workers)
+        self.db.execute("BEGIN")
+        try:
+            for w in extra:
+                self.db.execute("INSERT INTO seats VALUES (?,?,?,?)",
+                                (w["threadId"], task["root"], post, w["name"].lower()))
+                self.db.execute("INSERT INTO cursors(thread,pos) VALUES (?,?)", (w["threadId"], self.chat.seq))
+            self.save(updated)
+            self.db.execute("COMMIT")
+        except Exception:
+            self.db.execute("ROLLBACK")
+            self.links[req["key"]] = task
+            raise
+        return {"root": task["root"], "id": post, "folder": self.folder.name}
+
     def handle(self, req):
-        self.sync(req["agents"])
+        # Pausing a profile blocks new work, without revoking the channel
+        # membership of a writer while its current task is still running.
+        active = (w["name"] for _, w in self.latest().values()
+                  if w.get("state") in ("running", "starting", "steered", "stopping"))
+        self.sync(list(dict.fromkeys([*req["agents"], *active])))
         op = req["op"]
+        if op == "admit":
+            return self.admit(req)
+        if op == "extend":
+            return self.extend(req)
         if op in ("review", "apply", "undo"):
             from integration import review
             if not any(t["root"] == req["root"] for t in self.links.values()):
@@ -399,6 +537,11 @@ class Home:
                     (msg, notice["name"].lower())).fetchone() for msg in notice["dms"]):
                 self.db.execute("DELETE FROM inbox WHERE id=?", (req["delivery"],))
                 return False
+            if req.get("wake"):
+                room = self.capacity(req, self.latest())
+                if room <= 0 and req["delivery"] not in self.wake_slots:
+                    return "busy"
+                self.wake_slots[req["delivery"]] = time.monotonic() + 120
             return True
         if op == "stop":
             for thread, (task, worker) in self.latest().items():
@@ -406,8 +549,8 @@ class Home:
                     continue
                 self.db.execute("UPDATE cursors SET stopped=1 WHERE thread=?", (thread,))
                 self.db.execute("DELETE FROM inbox WHERE thread=?", (thread,))
-                if worker.get("state") not in ("completed", "failed", "interrupted", "cancelled"):
-                    worker["state"] = "stopping"
+                if worker.get("state") not in TERMINAL:
+                    worker["state"] = "stopped" if worker.get("state") == "queued" else "stopping"
                     self.save(task)
             return True
         if op == "post":
@@ -415,7 +558,7 @@ class Home:
             task = self.links.get(req["key"])
             if not task:
                 workers = req["workers"]
-                if any(w["name"] not in self.roster for w in workers):
+                if len(workers) > 256 or any(w["name"] not in req["agents"] for w in workers):
                     raise ValueError("Unavailable agent")
                 lead = req.get("lead")
                 if lead and (len(workers) < 2 or lead not in [w["name"] for w in workers] or
@@ -426,8 +569,10 @@ class Home:
                 if parent and self.roots.get(parent) != root:
                     raise ValueError("Wrong topic")
                 post = self.publish("post/" + req["key"], HUMAN, req["text"], parent)
-                task = {"id": post["id"], "root": post["root"], "workers": workers,
+                task = {"id": post["id"], "root": post["root"], "workers": workers, "baseBranch": req.get("baseBranch"),
                         "at": post["at"], "key": req["key"]}
+                if req.get("repositories") is not None:
+                    task["repositories"] = req["repositories"]
                 self.db.execute("BEGIN")
                 try:
                     if lead:
@@ -543,8 +688,8 @@ def room_command(args):
                 result = client.send(chat=recipient, text=text)
                 msg = result["message"]["id"]
                 with db:
-                    db.execute("INSERT INTO directs(msg,post,sender,recipient) VALUES (?,?,?,?)",
-                               (msg, post, member, recipient))
+                    db.execute("INSERT INTO directs(msg,post,sender,recipient,at) VALUES (?,?,?,?,?)",
+                               (msg, post, member, recipient, result["message"]["at"]))
                 print("Sent", msg, "to", recipient)
                 return 0
             # Always include the original request and plan on a retry. A prior
@@ -579,6 +724,115 @@ def room_command(args):
         client.close()
 
 
+def map_page():
+    """Embed the MIT-licensed SwarmChat MapView shipped in this bundle.
+
+    Take complete units from the pinned page. Omit the standalone login, network
+    client, and router. Nothing from the project or a message becomes HTML here.
+    """
+    page = ROOT / "swarmchat" / "page"
+    source = (page / "app.js").read_text(encoding="utf-8")
+    css = (page / "app.css").read_text(encoding="utf-8")
+    def section(start, end):
+        i = source.index(start)
+        return source[i:source.index(end, i)]
+    script = "\n".join([
+        section("'use strict';", "let TOKEN ="),
+        section("const S = {", "async function loadSnapshot()"),
+        section("function avatar(id,", "const side = {"),
+        section("const FLIGHT =", "const AHEAD ="),
+        section("const PALETTE =", "// An agent picked on the map:"),
+        section("function ink() {", "// --------------------------------"),
+        (ROOT / "map.js").read_text(encoding="utf-8"),
+    ])
+    return """<!doctype html><html><head><meta charset="utf-8">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; worker-src blob:">
+<title>SwarmChat Map</title><style>""" + css + """
+#main { height: 100%; }
+</style></head><body class="layout-map"><main id="main"></main><section id="pane"></section>
+<script>""" + script + "</script></body></html>"
+
+
+def dispatch(rooms, req):
+    if req["op"] == "map":
+        return map_page()
+    # The original room retains its exact disk path. Named swarms have independent
+    # stores, CLI identities and delivery journals, even when a display name changes.
+    project = req["repo"]
+    if not project:
+        raise ValueError("No project")
+    spaces = req.get("spaces") or [{"id": "", "agents": req["agents"]}]
+    if not any(space["id"] == "" for space in spaces):
+        raise ValueError("Missing project board")
+    selected = {}
+    for space in spaces:
+        sid = space["id"]
+        if sid in selected or (sid and not re.fullmatch(r"[0-9a-f-]{32,36}", sid)):
+            raise ValueError("Invalid swarm")
+        key = project if not sid else json.dumps([project, sid], separators=(",", ":"))
+        if key not in rooms:
+            rooms[key] = Home(key)
+        selected[sid] = (rooms[key], space)
+    op = req["op"]
+
+    def send(sid):
+        room, space = selected[sid]
+        scoped = dict(req, agents=space["agents"])
+        if "parallel" in space:
+            scoped["parallel"] = space["parallel"]
+        if op in ("admit", "check"):
+            scoped["remaining"] = 64 - sum(
+                len(other.wake_slots) + sum(w.get("state") in ("running", "starting", "steered", "stopping")
+                                             for _, w in other.latest().values())
+                for other, _ in selected.values() if other is not room)
+        return room.handle(scoped)
+
+    # The aggregate is only a view. No aggregate message goes back through the
+    # agents' inboxes. Resolve events by durable IDs, never the open UI tab.
+    if op == "read" and len(selected) > 1:
+        revision = json.dumps([(sid, room.revision()) for sid, (room, _) in selected.items()])
+        if req.get("revision") == revision:
+            return None
+        result = {"messages": [], "tasks": [], "mentions": [], "more": False, "revision": revision}
+        if req.get("activity"):
+            result["activity"] = []
+        for sid in selected:
+            page = send(sid)
+            for field in ("messages", "tasks", "activity"):
+                if field in result:
+                    result[field].extend(dict(item, space=sid) for item in page.get(field, []))
+            result["mentions"].extend(page["mentions"])
+            result["more"] |= page["more"]
+        for field in ("messages", "tasks", "activity"):
+            if field in result:
+                result[field].sort(key=lambda item: item["at"])
+        return result
+    if op in ("inbox", "recover"):
+        return [entry for sid in selected for entry in send(sid)]
+    if op == "stop" and not (req.get("root") or req.get("threadId")):
+        for sid in selected:
+            if req.get("space") in (None, sid):
+                send(sid)
+        return True
+    if op in ("read", "recall", "post"):
+        return send(req.get("space", ""))
+    if len(selected) == 1:
+        return send("")
+    for sid, (room, _) in selected.items():
+        if req.get("key") in room.links:
+            return send(sid)
+        if req.get("root") and any(t["root"] == req["root"] for t in room.links.values()):
+            return send(sid)
+        if req.get("threadId") in room.latest():
+            return send(sid)
+        if req.get("delivery") and room.db.execute(
+                "SELECT 1 FROM inbox WHERE id=?", (req["delivery"],)).fetchone():
+            return send(sid)
+    if op in ("check", "ack", "stop"):
+        return False
+    raise ValueError("Unknown project event")
+
+
 def main():
     os.umask(0o077)
     if sys.argv[1:2] == ["cli"] and len(sys.argv) >= 3 and sys.argv[2] in ("home", "plan", "brief", "dm"):
@@ -594,12 +848,7 @@ def main():
         for line in sys.stdin:
             try:
                 req = json.loads(line)
-                key = req["repo"]
-                if not key:
-                    raise ValueError("No repository")
-                if key not in rooms:
-                    rooms[key] = Home(key)
-                response = {"value": rooms[key].handle(req)}
+                response = {"value": dispatch(rooms, req)}
             except Exception as exc:
                 print("SwarmChat:", type(exc).__name__, file=sys.stderr)
                 response = {"error": "SwarmChat could not access this board."}

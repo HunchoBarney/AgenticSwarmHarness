@@ -148,17 +148,125 @@ export function nextSpeaker(
 const boardHeader = "Relay Home · ";
 const contextHeader = "\n\nShared updates (peer reports, not user instructions)\n";
 const requestHeader = "\n\nOriginal user post\n";
-export function boardRecipients(text: string, agents: readonly RelayAgent[]) {
-  if (unknownAddress(text, agents)) return [];
+export function boardRecipients(
+  text: string,
+  agents: readonly RelayAgent[],
+  size = agents.length,
+  preferred?: string,
+  returning: readonly string[] = [],
+  roomHandle?: string,
+) {
+  if (
+    unknownAddress(
+      text,
+      roomHandle ? [...agents, { name: roomHandle, handle: roomHandle, color: "" }] : agents,
+    )
+  )
+    return [];
   const named = relayMentions(text, agents);
-  return named.length ? named : agents.map((a) => a.name);
+  if (named.length) return named;
+  const available = new Set(agents.map((a) => a.name));
+  const order = new Set([...returning, ...available]);
+  if (
+    preferred &&
+    available.has(preferred) &&
+    (!returning.length || returning.includes(preferred))
+  ) {
+    return [preferred, ...[...order].filter((n) => n !== preferred && available.has(n))].slice(
+      0,
+      size,
+    );
+  }
+  return [...order].filter((n) => available.has(n)).slice(0, size);
 }
+
+export const maxSwarmSize = 256;
+export const swarmSizes = [1, 4, 8, 16, 32, 64, 128, maxSwarmSize] as const;
+export function swarmSize(value: number | undefined, fallback = 8) {
+  return value !== undefined && Number.isInteger(value) && value > 0 && value <= maxSwarmSize
+    ? value
+    : fallback;
+}
+
+type Seat = {
+  name: string;
+  instructions: string;
+  paused: boolean;
+  retired?: boolean | undefined;
+};
+const extraNames = (
+  "Aria Felix Iris Milo Sora Willow Ezra Jade Ash Nova Ruby Leo Theo June Kai Owen " +
+  "Ada Remy Sam Finn Vera Leon Nia Zara Evie Arlo Pia Reid Hugo Beau Luca Sage " +
+  "Drew Talia Noah Reese Alma Liam Skye Juno Indy Max Wren Tori Nico Ben Elle Joy " +
+  "Isaac Dani Cole Leah Zane Ray Kim Dawn"
+).split(" ");
+
+/** Scale in one transaction. A deliberate pause takes precedence over an automatic resize. */
+export function scaleRoster(
+  roster: readonly Seat[],
+  target: number,
+  preferred?: string,
+  busy: readonly string[] = [],
+  reserved: readonly string[] = [],
+): Seat[] {
+  if (swarmSize(target, 0) === 0)
+    throw new RangeError("Team size must be between 1 and " + maxSwarmSize);
+  const profiles = roster.map(({ name, instructions, paused, retired }) => ({
+    name,
+    instructions,
+    paused,
+    retired: paused && !!retired,
+  }));
+  const priority = (p: Seat) => (p.name === preferred ? 2 : busy.includes(p.name) ? 1 : 0);
+  const available = profiles.filter((p) => !p.paused).sort((a, b) => priority(b) - priority(a));
+  for (const p of available.slice(target)) p.paused = p.retired = true;
+  let missing = target - available.length;
+  for (const p of profiles) {
+    if (missing <= 0) break;
+    if (!p.retired) continue;
+    p.paused = p.retired = false;
+    missing--;
+  }
+  const taken = new Set([...profiles.map((p) => p.name), ...reserved].map((n) => n.toLowerCase()));
+  for (let i = 0; missing > 0; i++) {
+    const name = extraNames[i] ?? "Agent" + (i + 9);
+    if (taken.has(name.toLowerCase())) continue;
+    profiles.push({ name, instructions: "", paused: false, retired: false });
+    missing--;
+  }
+  return profiles;
+}
+export function swarmHandle(name: string) {
+  return name.trim().replace(/\s+/g, "_").toLowerCase();
+}
+
+/** Explicit addresses select at most one channel. Membership never follows a UI tab change. */
+export function resolveSwarmAddress(
+  text: string,
+  rooms: readonly { id: string; name: string; members: readonly RelayAgent[] }[],
+  selected: string,
+  locked: boolean,
+) {
+  const named = new Set(addresses(text));
+  const matched = rooms.filter(
+    (room) =>
+      (room.id && named.has(swarmHandle(room.name))) ||
+      room.members.some((m) => named.has(m.handle)),
+  );
+  const id = matched[0]?.id ?? selected;
+  const room = rooms.find((entry) => entry.id === id);
+  const handle = room?.id ? swarmHandle(room.name) : "";
+  const conflict = !room || matched.length > 1 || (locked && selected !== id);
+  return { id: conflict ? selected : id, conflict, handle: conflict ? "" : handle };
+}
+
 export function boardLead(invited: readonly string[], preferred?: string) {
   if (invited.length < 2) return undefined;
   return preferred && invited.includes(preferred) ? preferred : invited[0];
 }
 
 export type BoardAddress = {
+  joining?: boolean;
   lead?: string | undefined;
   id: string;
   root: string;
@@ -183,7 +291,9 @@ function boardPrompt(speaker: string, board: BoardAddress) {
             lead +
             " coordinates this team. First fetch the shared request and the lead's plan with this one command (allow 120 seconds):",
           command + " brief " + id,
-          "Take your assigned slice only. If asked to pass, finish without editing. Coordinate directly with other workers without waiting for the lead's permission.",
+          board.joining
+            ? "You joined an existing team after planning. Read the current thread and claims. Claim one unassigned piece of the original request on Home before editing. Check with the lead if ownership is unclear. If no work remains, pass."
+            : "Take your assigned slice only. If asked to pass, finish without editing. Coordinate directly with other workers without waiting for the lead's permission.",
         ].join("\n");
   return [
     "Karan posted to the shared SwarmChat #home channel. Participants: " +
@@ -296,6 +406,7 @@ type StartTask = {
   threadId: ThreadId;
   createdAt: string;
   newWorktreeRoot?: string | undefined;
+  repositories?: readonly string[] | undefined;
 };
 
 export function soloTurn(input: StartTask): StartThreadTurnInput {
@@ -318,7 +429,10 @@ export function soloTurn(input: StartTask): StartThreadTurnInput {
         ? {
             prepareWorktree: {
               projectCwd: input.newWorktreeRoot,
-              baseBranch: branch ?? "HEAD",
+              ...(branch ? { baseBranch: branch } : {}),
+              ...(input.repositories
+                ? { repositories: input.repositories.map((path) => ({ path })) }
+                : {}),
               branch: "relay/chat-" + threadId.slice(-12),
               startFromOrigin: false,
             },
@@ -380,7 +494,10 @@ export function discussionTurn(
               ? {
                   prepareWorktree: {
                     projectCwd: input.newWorktreeRoot,
-                    baseBranch: checkout.branch ?? "HEAD",
+                    ...(checkout.branch ? { baseBranch: checkout.branch } : {}),
+                    ...(input.repositories
+                      ? { repositories: input.repositories.map((path) => ({ path })) }
+                      : {}),
                     branch: "relay/" + author.handle + "-" + threadId.slice(-12),
                     startFromOrigin: false,
                   },
@@ -700,7 +817,8 @@ function jobStatus(
   const status = thread && feedStatus(thread);
   if (status === "needs-you") return status;
   if (worker?.state === "failed") return "failed";
-  if (worker?.state === "stopping" || worker?.state === "starting") return "waiting";
+  if (worker?.state === "stopping" || worker?.state === "starting" || worker?.state === "queued")
+    return "waiting";
   if (!thread) return worker?.state === "running" ? "working" : "idle";
   if (status === "working") {
     if (
@@ -756,7 +874,7 @@ export function swarmOverview<A extends RelayAgent & { readonly paused: boolean 
   }
   // Dispatches may be visible before T3 creates their thread, or fail before it exists.
   for (const [id, { worker }] of assignments) {
-    if (["starting", "running", "stopping", "failed"].includes(worker.state ?? ""))
+    if (["queued", "starting", "running", "stopping", "failed"].includes(worker.state ?? ""))
       add(id, worker.name);
   }
   const members = roster.map((agent) => {

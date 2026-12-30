@@ -13,12 +13,17 @@ export function RelayLogo() {
 export function Avatar({ agent, size = 34 }: { agent: RelayAgent; size?: number }) {
   const { color, handle } = agent;
   if (!relayAgents.some((a) => a.handle === handle)) {
-    const initials = handle.match(/\d{1,2}$/)?.[0] ?? handle.slice(0, 2).toUpperCase();
+    const initials = handle.match(/\d{1,3}$/)?.[0] ?? handle.slice(0, 2).toUpperCase();
     return (
       <span
         aria-hidden="true"
         className={styles["custom-avatar"]}
-        style={{ background: color, width: size, height: size, fontSize: size * 0.44 }}
+        style={{
+          background: color,
+          width: size,
+          height: size,
+          fontSize: size * (initials.length === 3 ? 0.34 : 0.44),
+        }}
       >
         {initials}
       </span>

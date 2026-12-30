@@ -4,11 +4,16 @@ import styles from "./home.module.css";
 import { T, useGT } from "gt-react";
 import { Link } from "@tanstack/react-router";
 import { useRef, useState } from "react";
-import { GitBranch, Paperclip, X, ListChecks, Wrench, Blocks } from "lucide-react";
+import { ChevronDown, GitBranch, Paperclip, X, ListChecks, Wrench, Blocks } from "lucide-react";
 import {
   type RelayAgent,
   availablePeers,
   boardLead,
+  boardRecipients,
+  resolveSwarmAddress,
+  swarmHandle,
+  maxSwarmSize,
+  swarmSizes,
   soloTurn,
   type RelayCheckout,
   openDiscussion,
@@ -18,12 +23,17 @@ import {
 import type { EnvironmentProject } from "@t3tools/client-runtime/state/shell";
 import { squashAtomCommandFailure } from "@t3tools/client-runtime/state/runtime";
 import { ComposerControl } from "../chat/ComposerControl";
-import { TeamContext, useTeam } from "./roster";
+import { useWorktreeRepositoryChoices } from "../../hooks/useWorktreeRepositoryChoices";
+import { resolveWorktreeRepositorySelection } from "@t3tools/client-runtime/state/thread-repositories";
+import { MenuCheckboxItem } from "../ui/menu";
+import { TeamContext, useTeam, liveRooms } from "./roster";
 import { ComposerSurface, composerMainSurfaceClassName } from "../chat/ComposerSurface";
 import { ComposerPrimaryActions } from "../chat/ComposerPrimaryActions";
 import { BranchToolbarEnvModeSelector } from "../BranchToolbarEnvModeSelector";
 import { Dialog, DialogHeader, DialogPanel, DialogPopup, DialogTitle } from "../ui/dialog";
 import { Menu, MenuPopup, MenuItem, MenuTrigger, MenuSeparator } from "../ui/menu";
+import { Popover, PopoverTrigger, PopoverPopup } from "../ui/popover";
+import { Input } from "../ui/input";
 import { type Choices, useComposerChoices, useComposerTools } from "./ComposerTools";
 import {
   isProviderSendTurnSupportedImageMimeType,
@@ -47,6 +57,81 @@ import { useConnectedEnvironmentIds, usePrimaryEnvironmentId } from "../../state
 import { useQuietThreadShells } from "../../state/entities";
 import { MentionInput } from "./MentionInput";
 import { useStartDiscussion } from "./DiscussionHost";
+
+function TaskSize({
+  count,
+  available,
+  choose,
+}: {
+  count: number;
+  available: number;
+  choose: (size: number) => void;
+}) {
+  const gt = useGT();
+  const [open, toggle] = useState(false);
+  const [value, setValue] = useState("");
+  const max = Math.min(maxSwarmSize, available);
+  const valid = Number.isInteger(Number(value)) && Number(value) > 0 && Number(value) <= max;
+  function pick(size: number) {
+    choose(size);
+    toggle(false);
+  }
+  return (
+    <Popover
+      open={open}
+      onOpenChange={(next) => {
+        if (next) setValue(String(count));
+        toggle(next);
+      }}
+    >
+      <PopoverTrigger
+        render={<Button variant="ghost" size="xs" aria-label={gt`Agents for this task`} />}
+      >
+        {count === 1 ? gt`1 agent` : gt`${{ count }} agents`} <ChevronDown />
+      </PopoverTrigger>
+      <PopoverPopup align="end" side="top" width="sm" padding="compact">
+        <div className="flex flex-col gap-2">
+          <div className="text-xs text-muted-foreground">{gt`Agents for this task`}</div>
+          <div className="grid grid-cols-4 gap-1">
+            {[...new Set([...swarmSizes.filter((n) => n <= max), max])].map((n) => (
+              <Button
+                key={n}
+                size="sm"
+                variant={n === count ? "secondary" : "outline"}
+                aria-pressed={n === count}
+                onClick={() => pick(n)}
+              >
+                {n}
+              </Button>
+            ))}
+          </div>
+          <div className="flex gap-2">
+            <Input
+              type="number"
+              min={1}
+              max={max}
+              aria-label={gt`Custom agent count`}
+              value={value}
+              onChange={(e) => setValue(e.target.value)}
+              onKeyDown={(e) => {
+                if (e.key === "Enter") {
+                  e.preventDefault();
+                  e.stopPropagation();
+                  if (valid) pick(Number(value));
+                }
+              }}
+            />
+            <Button
+              size="sm"
+              disabled={!valid}
+              onClick={() => pick(Number(value))}
+            >{gt`Apply`}</Button>
+          </div>
+        </div>
+      </PopoverPopup>
+    </Popover>
+  );
+}
 async function prepareAttachments(
   files: File[],
   existing: UploadChatImageAttachment[],
@@ -80,6 +165,7 @@ async function prepareAttachments(
 export function NewTask({
   projects,
   initialProject,
+  space = "",
   reply,
   solo,
   initialAgent,
@@ -91,6 +177,7 @@ export function NewTask({
 }: {
   projects: readonly EnvironmentProject[];
   initialProject: string;
+  space?: string;
   reply?: BoardReply;
   solo?: (id: ThreadId) => void;
   initialAgent?: RelayAgent;
@@ -107,6 +194,7 @@ export function NewTask({
   const [stored, saveDraft] = useLocalStorage(
     "relay.draft.v2." +
       selected +
+      (space ? "." + space : "") +
       "." +
       (solo ? "solo" : (reply?.root ?? (inline ? "home" : "composer"))),
     defaultPrompt,
@@ -120,26 +208,49 @@ export function NewTask({
   const fileInput = useRef<HTMLInputElement>(null);
   const [images, setImages] = useState<UploadChatImageAttachment[]>([]);
   const [preparing, setPreparing] = useState(false);
-  const [choices, change] = useComposerChoices(initialChoices);
-  const team = useTeam(selected);
+  const [overrides, change] = useComposerChoices(initialChoices);
+  const selectedRoom = reply?.space ?? (selected === initialProject ? space : "");
+  const projectTeam = useTeam(selected, selectedRoom);
+  const rooms = liveRooms(projectTeam.rooms);
+  const route = resolveSwarmAddress(solo ? "" : prompt, rooms, selectedRoom, !!reply);
+  const team = useTeam(selected, route.id);
+  const choices: Choices = {
+    ...(!solo && team.room.model ? { model: team.room.model } : {}),
+    ...(!solo && team.room.mode ? { mode: team.room.mode } : {}),
+    ...overrides,
+  };
+  const aliases = projectTeam.rooms
+    .filter((r) => r.id && !r.archived && !r.paused && (!reply || r.id === selectedRoom))
+    .map((r) => ({
+      name: r.name.replace(/\s+/g, "_"),
+      handle: swarmHandle(r.name),
+      color: "#76c4ff",
+    }));
+  const suggestions = reply
+    ? team.agents
+    : rooms.flatMap((r) => r.members.filter((m) => r.agents.includes(m.name)));
+  const scope = selected + "/" + route.id;
   const paused =
     !solo &&
     !comment &&
     relayMentions(prompt, team.history).find((name) => !team.agents.some((a) => a.name === name));
-  const unknown = !solo && !comment && unknownAddress(prompt, team.roster);
+  const unknown = !solo && !comment && unknownAddress(prompt, [...team.roster, ...aliases]);
   const addressed = relayMentions(prompt, team.agents);
-  const count = addressed.length || team.agents.length;
-  const lead = boardLead(
-    addressed.length ? addressed : team.agents.map((agent) => agent.name),
-    team.lead,
-  );
+  const [override, setOverride] = useState<{ repo: string; count: number } | null>(null);
+  const returning = reply?.peers.map((peer) => peer.name) ?? [];
+  const size =
+    override?.repo === scope
+      ? override.count
+      : returning.filter((name) => team.agents.some((p) => p.name === name)).length ||
+        team.taskSize;
+  const invited = boardRecipients(prompt, team.agents, size, team.lead, returning, route.handle);
+  const count = invited.length;
+  const lead = boardLead(invited, team.lead);
   const separate =
     !solo &&
     hasBoard() &&
     !comment &&
-    (count > 1 ||
-      (!!reply?.peers.length &&
-        !reply.peers.some((peer) => peer.name === (addressed[0] ?? team.agents[0]?.name))));
+    (count > 1 || (!!reply?.peers.length && !reply.peers.some((peer) => peer.name === invited[0])));
   const [plan, setPlan] = useState(false);
   const [isolated, setIsolated] = useState(false);
   const [error, setError] = useState("");
@@ -161,6 +272,19 @@ export function NewTask({
         )
       : NO_CHAT_GIT_STATUS_ATOM,
   );
+  const tracked = useWorktreeRepositoryChoices(project ?? null, { revalidateOnReturn: true });
+  const [picked, setPicked] = useState<{ scope: string; paths: string[] } | null>(null);
+  const preset = reply?.repositories ?? (!solo ? team.room.folders : undefined);
+  const candidates =
+    tracked.choices?.filter((c) => !preset || preset.includes(c.repositoryPath)) ?? null;
+  const chosen = picked?.scope === scope ? picked.paths : preset;
+  const selectionOfRepos = resolveWorktreeRepositorySelection({ choices: candidates, chosen });
+  const paths = selectionOfRepos.selected;
+  const repositories = candidates?.length ? paths : undefined;
+  const requiresSelection = !!candidates?.length && !paths.length;
+  const sharedPlan =
+    separate && plan && !checkout?.isRepo && tracked.choices !== null && !candidates?.length;
+  const worktree = !sharedPlan && (isolated || separate || !!(preset && repositories?.length));
   const tools = useComposerTools({
     project,
     choices,
@@ -189,6 +313,14 @@ export function NewTask({
   const board = usePostBoard();
   const direct = useOrchestrationCommand(startComposerTurn, { reportFailure: false });
   async function assign() {
+    if (!solo && route.conflict) {
+      setError(gt`Mention one swarm at a time.`);
+      return;
+    }
+    if (!solo && team.room.archived) {
+      setError(gt`Swarm paused`);
+      return;
+    }
     if (!solo && hasBoard() && project && primary !== project.environmentId) {
       setError(gt`Home requires a local project. Use Messages for a remote conversation.`);
       return;
@@ -198,7 +330,7 @@ export function NewTask({
       busy.current = true;
       setSending(true);
       try {
-        await postComment(projectKey(project), prompt, reply);
+        await postComment(projectKey(project), prompt, reply, route.id);
         setPrompt("");
         setComment(false);
         assigned(projectKey(project));
@@ -222,7 +354,7 @@ export function NewTask({
       !prompt.trim()
     )
       return;
-    if (!solo && !hasBoard() && navigator.userAgent.includes("RelayMac/")) {
+    if (!solo && !hasBoard() && (route.id || navigator.userAgent.includes("RelayMac/"))) {
       setError(gt`SwarmChat unavailable`);
       return;
     }
@@ -230,17 +362,28 @@ export function NewTask({
     setSending(true);
     setError("");
     try {
-      if (separate && !checkout?.isRepo) {
+      if (
+        worktree &&
+        (requiresSelection ||
+          tracked.choices === null ||
+          (!!preset && !!tracked.choices?.length && !paths.length && !checkout?.isRepo))
+      ) {
+        setError(gt`Choose repositories`);
         busy.current = false;
         setSending(false);
-        setError(gt`Parallel coding needs a Git repository. Mention one agent to use this folder.`);
+        return;
+      }
+      if (worktree && !checkout?.isRepo && !repositories?.length) {
+        busy.current = false;
+        setSending(false);
+        setError(gt`Choose a Git repository for parallel edits, or use Plan for shared research.`);
         return;
       }
       const location: RelayCheckout = {
         projectId: project.id,
         modelSelection: selection,
         runtimeMode: mode,
-        branch: isolated || separate ? (checkout?.refName ?? null) : null,
+        branch: worktree ? (checkout?.refName ?? null) : null,
         worktreePath: null,
         interactionMode: plan ? "plan" : "default",
       };
@@ -248,13 +391,17 @@ export function NewTask({
         checkout: location,
         request: prompt,
         attachments: images,
-        newWorktreeRoot: isolated || separate ? project.workspaceRoot : undefined,
+        newWorktreeRoot: worktree ? project.workspaceRoot : undefined,
+        repositories: worktree ? repositories : undefined,
       };
       const threadId = newThreadId();
       if (!solo && hasBoard()) {
         await board({
           project,
           ...task,
+          size,
+          space: route.id,
+          sharedPlan,
           reply: reply
             ? {
                 ...reply,
@@ -265,6 +412,7 @@ export function NewTask({
               }
             : undefined,
         });
+        setOverride(null);
         setPrompt("");
         setImages([]);
         assigned(projectKey(project));
@@ -331,7 +479,7 @@ export function NewTask({
       <div className="min-w-0" inert={sending} aria-busy={sending}>
         {!inline && (
           <div className={styles["dialog-project"]}>
-            <T>Repository</T>
+            <T>Project</T>
             <Select
               value={project ? projectKey(project) : null}
               items={projects.map((p) => ({ value: projectKey(p), label: p.title }))}
@@ -342,8 +490,8 @@ export function NewTask({
                 setIsolated(false);
               }}
             >
-              <SelectTrigger className="min-w-0 flex-1" aria-label={gt`Repository`}>
-                <SelectValue placeholder={gt`Choose a repository`} />
+              <SelectTrigger className="min-w-0 flex-1" aria-label={gt`Project`}>
+                <SelectValue placeholder={gt`Choose a project`} />
               </SelectTrigger>
               <SelectPopup>
                 {projects.map((p) => (
@@ -363,6 +511,7 @@ export function NewTask({
                 <MentionInput
                   ref={input}
                   mentions={!solo}
+                  suggestions={[...aliases, ...suggestions]}
                   aria-label={
                     solo ? gt`Message` : reply ? gt`Reply on Home` : gt`Task instructions`
                   }
@@ -374,7 +523,11 @@ export function NewTask({
                       ? gt`Post a comment without starting work`
                       : solo
                         ? gt`Ask anything`
-                        : gt`Ask the team or @mention an agent`
+                        : team.room.id
+                          ? gt`Message ${{ name: team.room.name }}`
+                          : team.agents.length === 1 && team.rooms.length === 1
+                            ? gt`Ask anything`
+                            : gt`Ask the team or @mention an agent`
                   }
                   onValue={setPrompt}
                   onPaste={(e) => {
@@ -509,7 +662,8 @@ export function NewTask({
                         !preparing &&
                         (!!solo || !!team.agents.length) &&
                         !paused &&
-                        !unknown
+                        !unknown &&
+                        (!!solo || !route.conflict)
                       }
                       hideCompactToggle
                       onPreviousPendingQuestion={() => {}}
@@ -534,9 +688,47 @@ export function NewTask({
               <ComposerSurface.ContextStrip className={styles["task-options"]}>
                 {project && !project.isScratch && (
                   <>
-                    {separate || !!reply?.peers.length ? (
+                    {worktree && !!candidates?.length && !reply?.peers.length && (
+                      <Menu
+                        onOpenChange={(v) => {
+                          if (v) tracked.refresh();
+                        }}
+                      >
+                        <MenuTrigger
+                          render={
+                            <ComposerControl size="xs" aria-label={gt`Choose repositories`} />
+                          }
+                        >
+                          {selectionOfRepos.label}
+                          <ChevronDown />
+                        </MenuTrigger>
+                        <MenuPopup className="max-h-64 overflow-auto">
+                          {candidates.map((c) => (
+                            <MenuCheckboxItem
+                              key={c.repositoryPath}
+                              checked={paths.includes(c.repositoryPath)}
+                              onCheckedChange={(v) =>
+                                setPicked({
+                                  scope,
+                                  paths: v
+                                    ? [...paths, c.repositoryPath]
+                                    : paths.filter((p) => p !== c.repositoryPath),
+                                })
+                              }
+                            >
+                              {c.relativePath ?? c.name}
+                            </MenuCheckboxItem>
+                          ))}
+                        </MenuPopup>
+                      </Menu>
+                    )}
+                    {separate || !!reply?.peers.length || !!(worktree && preset) ? (
                       <span className="truncate text-xs text-muted-foreground">
-                        {count === 1 ? gt`Agent checkout` : gt`Separate worktrees`}
+                        {sharedPlan
+                          ? gt`Shared folder`
+                          : count === 1
+                            ? gt`Agent checkout`
+                            : gt`Separate worktrees`}
                       </span>
                     ) : (
                       <BranchToolbarEnvModeSelector
@@ -555,14 +747,26 @@ export function NewTask({
                   </>
                 )}
                 <div className="flex-1" />
-                {!solo && hasBoard() && project && (
-                  <span className="truncate text-xs text-muted-foreground">
-                    {unknown
-                      ? ""
-                      : addressed.length
-                        ? addressed.join(", ")
-                        : gt`${{ count }} agents`}
-                    {!unknown && lead && <> · {gt`${{ name: lead }} leads`}</>}
+                {!solo && hasBoard() && project && !unknown && count > 0 && (
+                  <span className="flex min-w-0 items-center gap-1 truncate text-xs text-muted-foreground">
+                    {team.rooms.length > 1 && (
+                      <span className="truncate">
+                        {team.room.id ? team.room.name : gt`General`} ·{" "}
+                      </span>
+                    )}
+                    {addressed.length ? (
+                      <span className="truncate">{addressed.join(", ")}</span>
+                    ) : (
+                      <TaskSize
+                        count={count}
+                        available={team.agents.length}
+                        choose={(n) => setOverride({ repo: scope, count: n })}
+                      />
+                    )}
+                    {lead && <span className="truncate">· {gt`${{ name: lead }} leads`}</span>}
+                    {count > team.parallel && (
+                      <span className="shrink-0">· {gt`${{ count: team.parallel }} at once`}</span>
+                    )}
                   </span>
                 )}
                 {online && tools.permissions}
@@ -570,10 +774,20 @@ export function NewTask({
             )}
           </ComposerSurface.Shell>
         </TeamContext>
-        {unknown && (
+        {!solo && route.conflict && (
+          <p role="alert">
+            <T>Mention one swarm at a time.</T>
+          </p>
+        )}
+        {unknown && !route.conflict && (
           <p role="alert">{gt`Unknown agent @${{ name: unknown }}. Check the mention before sending.`}</p>
         )}
-        {project && !comment && !solo && (!team.agents.length || paused) && (
+        {project && !solo && team.frozen && (
+          <p role="alert">
+            <T>Swarm paused</T>
+          </p>
+        )}
+        {project && !comment && !solo && !team.frozen && (!team.agents.length || paused) && (
           <p role="alert">
             <T>Enable this agent or choose an available agent in Agents.</T>
           </p>
