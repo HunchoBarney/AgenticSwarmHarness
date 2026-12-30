@@ -25,7 +25,7 @@ if gh release view "$tag" -R "$repo" --json isDraft --jq '.isDraft' > /dev/null 
 else
   gh release create "$tag" -R "$repo" --draft --target "$sha" \
     --title "Relay for Apple silicon · Build $build" \
-    --notes "Download **Relay-Mac.zip** once, extract the entire folder and open **Open Relay.command**. Future builds install on the next clean launch. This free build is unsigned and uses your browser. [Setup and update instructions](https://github.com/$repo/blob/$sha/README.md)."
+    --notes "On Apple silicon with macOS 14 or later, unzip **Relay-Mac.zip** and drag **Relay.app** to Applications. Open Relay from the Dock. The app checks for updates on launch. This free build uses an ad hoc signature and is not notarized. [Setup and update instructions](https://github.com/$repo/blob/$sha/README.md)."
 fi
 gh release upload "$tag" -R "$repo" release/Relay-Mac.zip release/relay-mac.txt --clobber
 require_current

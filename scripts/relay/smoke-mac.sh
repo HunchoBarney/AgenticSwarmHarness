@@ -37,6 +37,12 @@ chmod +x "$temp/bin/curl"
 PATH="$temp/bin:$PATH" /bin/bash "$app/update.sh" "$temp/versions" 1
 test "$(cat "$temp/versions/current")" = "$build"
 app="$temp/versions/$build"
+codesign --verify --strict "$app/Relay.app"
+test -L "$app/Runtime"
+mkdir -p "$HOME/Code/X Style Coding Harness"
+# Move the app out of its download folder to prove it is self-contained.
+mv "$temp/Relay/Relay.app" "$temp/Relay.app"
+"$temp/Relay.app/Contents/MacOS/Relay" --relay-smoke
 "$app/Runtime/t3" --version
 "$app/Runtime/t3" --base-dir "$HOME/state" --host 127.0.0.1 --port 39158 \
   --no-browser --auto-bootstrap-project-from-cwd "$HOME/project" > "$temp/server.log" 2>&1 &

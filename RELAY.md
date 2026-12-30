@@ -24,6 +24,7 @@ vp run check:changed
 (cd apps/web && vp build)
 bash scripts/relay/package.sh
 # Run on an Apple silicon machine
+bash scripts/relay/bundle-app.sh
 bash scripts/relay/smoke-mac.sh
 # Publish the verified build from the current main revision
 bash scripts/relay/publish.sh

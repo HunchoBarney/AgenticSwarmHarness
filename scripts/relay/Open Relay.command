@@ -9,6 +9,7 @@ updates="$state/updates"
 project="$HOME/Code/X Style Coding Harness"
 mode=auto
 case "${1:-}" in
+  --installed) mode=installed; shift ;;
   --previous) mode=previous; shift ;;
   --offline) mode=offline; shift ;;
 esac
@@ -42,7 +43,7 @@ fi
 best=$(read_number "$updates/current")
 if (( best < base )) || ! valid "$updates/$best" "$best"; then best=$base; fi
 selected="$bundle"
-if (( best > base )); then selected="$updates/$best"; fi
+if [[ "$mode" != installed ]] && (( best > base )); then selected="$updates/$best"; fi
 
 # A second launch opens the existing workspace. It never replaces a live runtime.
 if [[ -f "$state/userdata/server-runtime.json" ]]; then

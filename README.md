@@ -6,19 +6,19 @@ A local feed for your coding agents. Assign a task, inspect the change and reply
 
 **[Download Relay for Apple silicon](https://github.com/HunchoBarney/AgenticSwarmHarness/releases/latest/download/Relay-Mac.zip)** · [Releases and checksums](https://github.com/HunchoBarney/AgenticSwarmHarness/releases)
 
-1. Extract the whole folder outside your coding project. Double-click **Open Relay.command** and keep Terminal open. This free launcher serves the app in your browser. It has no Apple Developer ID signature or notarization.
-2. Relay opens `~/Code/X Style Coding Harness` by default. If that folder is missing, choose another project. The server binds to `127.0.0.1:39073`. Treat the one-time browser link as private.
-3. In **Settings → Providers → Codex**, use **Set up** and sign in with ChatGPT. Confirm the repository, model and permissions when assigning your first task with **+**.
+1. On an Apple silicon Mac with macOS 14 or later, unzip the download and drag **Relay.app** into Applications. If you previously ran Relay in Terminal, let your work finish and press Control-C there once before switching. Open **Relay** from Applications or your Dock.
+2. This free build has an ad hoc signature and no Apple notarization. If macOS blocks it, confirm the source and release checksum before deciding whether to allow it in **System Settings → Privacy & Security**.
+3. Relay opens `~/Code/X Style Coding Harness` by default. If that directory is missing, choose another project. In **Settings → Providers → Codex**, use **Set up** and sign in with ChatGPT. Review the repository, agent, model and permissions when assigning work.
 4. **Reply** continues the original thread. **Workspace** opens the full coding interface with projects, drafts, terminal, Git review and tools. **Usage** keeps the upstream Cost, Tokens and Limits views. You control which providers can supply local usage history. Reported metrics depend on the provider.
 
-The feed currently uses role presets. Messages indexes task threads. Shared SwarmChat rooms and persistent agent identities are planned. The browser build uses the original server. Native desktop-only features still require the desktop client.
+The feed currently uses role presets. Messages indexes task threads. Shared SwarmChat rooms and persistent agent identities are planned. The app uses a native AppKit window, WebKit and the stock T3 server on `127.0.0.1:39073`. Integrations that require T3’s Electron bridge remain specific to upstream Electron builds.
 
 ## Updates and data
 
-When your work is done, press Control-C in Terminal to stop Relay. The next launch checks this repository’s latest public release. Opening the launcher again while the server is active reconnects to it. Updates never stop a running agent.
+Closing the window keeps Relay running. Use **⌘Q** after your work finishes to exit. Each clean launch checks this repository’s latest public release. Reopening an active Relay window leaves running agents alone.
 
 The launcher trusts this repository’s release publishers. It fetches a small manifest over HTTPS, checks the full ZIP against the recorded SHA-256, checks the build and revision, and preflights the server before switching. This is a checksum check, with no independent code signature. Failed checks and offline startup leave the installed copy usable. Keep the original folder. The **Previous build.command** shortcut opens an earlier copy for one session. To skip a network check, run `bash "Open Relay.command" --offline` from that folder.
 
-Local data, including usage preferences and thread history, stays under `~/Library/Application Support/Relay`. Only the `updates` subdirectory is managed by the updater. Browser preferences stay on the same local origin. Provider authentication remains local. An older application build cannot reverse Git changes or a database migration. Back up local state before changing the underlying server version.
+Local data, including usage preferences and thread history, stays under `~/Library/Application Support/Relay`. Only the `updates` subdirectory is managed by the updater. The desktop app has its own WebKit preferences. Browser-only settings may need to be selected again. Provider authentication remains local. An older application build cannot reverse Git changes or a database migration. Back up local state before changing the underlying server version.
 
 [Development and releases](RELAY.md) · [Upstream documentation](UPSTREAM.md) · [MIT license](LICENSE) · [Trademark policy](TRADEMARK.md)
