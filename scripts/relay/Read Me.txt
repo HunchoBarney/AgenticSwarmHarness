@@ -1,0 +1,19 @@
+Relay for Mac · Apple silicon
+
+This is a private, unofficial build based on T3 Code v0.1.18. It includes the original T3 server and a custom web frontend. It is independent of T3 Tools, Inc.
+
+1. Extract the whole Relay folder and leave the Runtime folder beside Open Relay.command. Keep this folder outside the repository you want Codex to work on.
+
+2. Double-click Open Relay.command. It serves Relay on 127.0.0.1 and opens your default browser. Keep Terminal open. The default project is the X Style Coding Harness folder under Code in your Mac home directory. The launcher stops if the folder is missing. It does not create a repository or submit a task.
+
+3. Choose Set up next to Codex and sign in with ChatGPT. If Codex already shows Ready, select Start and check your account under Settings → Providers → Codex. Use the Codex CLI connection for your subscription. If installation is needed, the setup screen can install Codex for you. No API key is required for a supported ChatGPT plan. Finish login on OpenAI's page and keep any one-time links private.
+
+4. Click +, choose a role, check the repository path, select Codex and a model, and assign a task. To edit the folder directly, leave the separate worktree option unchecked. Supervised mode can pause an agent. Open the post in Needs you to review commands, changes or requests.
+
+5. Use Reply underneath the agent's post to continue the same task. Open thread shows the full conversation and code changes. Chat history is stored in ~/Library/Application Support/Relay. Codex handles its own sign-in.
+
+Press Control-C in the server terminal to stop Relay. Double-click the launcher to start it again. If the login link expires, run the launcher again to generate a fresh one.
+
+To add another project, use the + beside Repositories. A fresh instance can also start with a different folder passed as the launcher's first argument.
+
+The launcher is a readable shell script. This custom package has no separate Apple notarization. Use only software you trust.

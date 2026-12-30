@@ -1,0 +1,927 @@
+/* The timeline has its own, always-dark palette, independent of the editor theme. */
+.relay-home {
+  --color-robot-outline: #13141c;
+  --color-robot-highlight: #fff;
+  --color-robot-shadow: #000;
+  --accent: #1d9bf0;
+  --muted: #8b9097;
+  --rule: #282b30;
+  --panel: #111315;
+  --hover: #0b0c0e;
+  color-scheme: dark;
+  width: 100%;
+  height: 100dvh;
+  overflow: hidden;
+  background: #000;
+  color: #f3f4f6;
+  font:
+    15px/1.4 "Inter Variable",
+    Inter,
+    system-ui,
+    sans-serif;
+  letter-spacing: -0.015em;
+  text-align: left;
+}
+.relay-home :is(button, a, input, textarea, select) {
+  color: inherit;
+  font: inherit;
+  letter-spacing: inherit;
+  outline-offset: 3px;
+}
+.relay-home :is(button, a) {
+  cursor: pointer;
+  text-decoration: none;
+  -webkit-app-region: no-drag;
+}
+.relay-home :is(button, a):hover {
+  color: var(--accent);
+}
+.relay-home button:disabled {
+  cursor: default;
+  opacity: 0.48;
+}
+.relay-home :where(button, a) svg {
+  flex: none;
+  stroke-width: 1.65;
+}
+.relay-home strong,
+.relay-home h2,
+.relay-home h1 {
+  font-weight: 730;
+  letter-spacing: -0.028em;
+}
+.relay-home h2 {
+  font-size: 19px;
+}
+.relay-home h1 {
+  font-size: 23px;
+}
+.relay-home small {
+  display: block;
+  font-size: 13px;
+  color: var(--muted);
+}
+.relay-home :is(input, textarea)::placeholder {
+  color: var(--muted);
+  opacity: 1;
+}
+.relay-grid {
+  display: grid;
+  grid-template-columns: 20% minmax(0, 52%) 28%;
+  max-width: 1260px;
+  margin: 0 auto;
+  height: 100%;
+}
+.relay-grid > aside,
+.relay-timeline {
+  scrollbar-width: none;
+  overflow-y: auto;
+  min-height: 0;
+  overscroll-behavior-y: contain;
+}
+.relay-side {
+  padding: 20px 16px 22px 24px;
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+}
+.relay-side .relay-brand {
+  display: flex;
+  align-items: center;
+  gap: 9px;
+  font-size: 28px;
+  margin-bottom: 27px;
+  line-height: 1.2;
+}
+.relay-brand strong {
+  font-weight: 800;
+}
+.relay-side nav {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  gap: 7px;
+}
+.relay-side nav :is(button, a) {
+  display: flex;
+  align-items: center;
+  gap: 19px;
+  font-size: 18px;
+  font-weight: 450;
+  position: relative;
+  padding: 10px 16px 10px 12px;
+  margin-left: -12px;
+  border-radius: 28px;
+}
+.relay-side nav :is(button, a):hover {
+  background: var(--panel);
+  color: white;
+}
+.relay-side nav svg {
+  width: 23px;
+  height: 23px;
+}
+.relay-side nav [data-active="true"] {
+  font-weight: 740;
+}
+.relay-side nav [data-active="true"]:not(:has(b)):after {
+  content: "";
+  width: 6px;
+  height: 6px;
+  position: absolute;
+  left: 34px;
+  top: 6px;
+  background: var(--accent);
+  border-radius: 100%;
+}
+.relay-home b {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  min-width: 19px;
+  height: 19px;
+  padding: 0 5px;
+  background: var(--accent);
+  border-radius: 15px;
+  color: #fff;
+  font-size: 12px;
+  font-weight: 650;
+}
+.relay-side nav b {
+  position: absolute;
+  left: 24px;
+  top: 2px;
+  box-shadow: 0 0 0 2px #000;
+}
+.relay-side .relay-user {
+  margin-top: auto;
+  padding-top: 27px;
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  width: 100%;
+  font-size: 14px;
+}
+.relay-user > svg:first-child {
+  width: 39px;
+  height: 39px;
+  background: #15181b;
+  border: 1px solid var(--rule);
+  border-radius: 50%;
+  padding: 8px;
+}
+.relay-user > svg:last-child {
+  margin-left: auto;
+}
+.relay-timeline {
+  border-inline: 1px solid var(--rule);
+  position: relative;
+  padding-bottom: 100px;
+  overflow-anchor: none;
+}
+.relay-tabs {
+  position: sticky;
+  top: 0;
+  display: flex;
+  height: 60px;
+  z-index: 4;
+  border-bottom: 1px solid var(--rule);
+  background: rgba(0, 0, 0, 0.94);
+  backdrop-filter: blur(12px);
+}
+.relay-tabs > button {
+  flex: 1;
+  font-size: 16px;
+  color: #bcc0c5;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  gap: 7px;
+  position: relative;
+  white-space: nowrap;
+}
+.relay-tabs > button:hover {
+  background: #101112;
+  color: white;
+}
+.relay-tabs > button[aria-pressed="true"] {
+  color: #fff;
+  font-weight: 730;
+}
+.relay-tabs > button[aria-pressed="true"]::after {
+  position: absolute;
+  content: "";
+  width: 73px;
+  height: 4px;
+  bottom: 0;
+  border-radius: 99px;
+  background: var(--accent);
+}
+.relay-timeline .relay-new {
+  position: fixed;
+  bottom: 26px;
+  left: calc(50% + min(22vw, 277px) - 80px);
+  background: var(--accent);
+  width: 61px;
+  height: 61px;
+  display: grid;
+  place-items: center;
+  color: white;
+  border-radius: 50%;
+  box-shadow: 0 5px 18px #0008;
+  z-index: 5;
+}
+.relay-home :is(.relay-new, .blue-button):hover {
+  color: white;
+  background: #1985cf;
+}
+.relay-alternate,
+.relay-filter,
+.relay-repos header,
+.relay-composer :is(header, footer) {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+}
+.relay-alternate,
+.relay-filter {
+  width: 100%;
+  padding: 10px 20px;
+}
+.relay-filter {
+  color: var(--muted);
+  border-bottom: 1px solid var(--rule);
+  font-size: 14px;
+}
+.relay-filter span,
+.relay-repos button span,
+.relay-conversation span,
+.relay-conversation small {
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.relay-post {
+  display: flex;
+  gap: 12px;
+  padding: 17px 19px 13px 16px;
+  border-bottom: 1px solid var(--rule);
+  align-items: flex-start;
+  contain-intrinsic-size: auto 206px;
+  content-visibility: auto;
+}
+.relay-avatar {
+  border-radius: 50%;
+  flex: none;
+  display: block;
+}
+.relay-post .post-avatar {
+  flex: none;
+}
+.relay-post .post-body {
+  min-width: 0;
+  flex: 1;
+}
+.relay-post header,
+.post-byline,
+.post-state,
+.agent-status,
+.relay-meta,
+.relay-meta a,
+.relay-post footer,
+.relay-post footer :is(button, a) {
+  display: flex;
+  align-items: center;
+}
+.relay-post header {
+  color: var(--muted);
+  gap: 5px;
+  font-size: 14px;
+  line-height: 23px;
+}
+.post-byline {
+  gap: 5px;
+  min-width: 0;
+}
+.post-byline strong {
+  color: #f4f5f6;
+  font-size: 16px;
+}
+.post-byline span {
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.post-byline:hover strong {
+  text-decoration: underline;
+}
+.relay-post .post-open {
+  margin-left: auto;
+  padding: 2px;
+}
+.post-state {
+  margin-left: 6px;
+  font-size: 13px;
+  font-weight: 560;
+  white-space: nowrap;
+}
+.post-state:before,
+.agent-status:before {
+  content: "";
+  width: 8px;
+  height: 8px;
+  margin-right: 7px;
+  background: var(--muted);
+  border-radius: 50%;
+}
+.relay-home [data-status="needs-you"] {
+  color: #ffca31;
+}
+.relay-home [data-status="needs-you"]:before {
+  background: #ffca31;
+}
+.relay-home [data-status="working"]:before {
+  background: #45dc73;
+}
+.relay-home :is([data-status="failed"], [data-status="limited"]):before {
+  background: #ff625b;
+}
+.relay-home .post-title {
+  display: block;
+  font-size: 13px;
+  color: var(--muted);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  margin: 2px 0 6px;
+}
+.post-content {
+  margin-top: 4px;
+  overflow-wrap: anywhere;
+}
+.post-text {
+  white-space: pre-wrap;
+  line-height: 1.5;
+}
+.relay-home .relay-text-button,
+.relay-home .relay-notice,
+.relay-composer a {
+  color: var(--accent);
+  font-size: 14px;
+}
+.relay-home .relay-text-button:hover {
+  text-decoration: underline;
+}
+.post-followup {
+  margin-top: 10px;
+  padding: 6px 12px;
+  border-left: 2px solid var(--rule);
+  font-size: 14px;
+  color: #bcc0c5;
+}
+.post-followup strong {
+  color: #fff;
+  margin-right: 6px;
+}
+.relay-home .relay-attachment-error {
+  display: inline-block;
+  margin-top: 10px;
+}
+.relay-home .post-media {
+  display: block;
+  width: 100%;
+  overflow: hidden;
+  margin-top: 12px;
+  border-radius: 15px;
+  border: 1px solid var(--rule);
+  background: #111;
+  cursor: zoom-in;
+}
+.post-media img {
+  width: 100%;
+  max-height: 415px;
+  object-fit: contain;
+}
+.relay-meta {
+  margin-top: 13px;
+  gap: 5px;
+  color: var(--muted);
+  font-size: 12px;
+  white-space: nowrap;
+}
+.relay-meta :is(span, a) {
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.relay-meta a {
+  color: var(--accent);
+  gap: 4px;
+  margin-left: 5px;
+}
+.relay-meta svg {
+  flex: none;
+}
+.post-model {
+  margin-left: auto;
+  max-width: 40%;
+}
+.relay-post footer {
+  justify-content: space-between;
+  margin-top: 12px;
+  color: #a4a8ad;
+  font-size: 13px;
+}
+.relay-post footer :is(button, a) {
+  gap: 7px;
+  min-height: 26px;
+  padding: 1px 4px;
+}
+.relay-post footer button[aria-pressed="true"] {
+  color: var(--accent);
+}
+.relay-choices,
+.post-reply {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  margin-top: 12px;
+}
+.relay-choices {
+  flex-wrap: wrap;
+}
+.relay-choices button,
+.relay-home .relay-review {
+  border-radius: 24px;
+  border: 1px solid #3b3e43;
+  font-size: 14px;
+  padding: 7px 15px;
+}
+.relay-home .relay-review {
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+  margin-top: 12px;
+  color: #ffca31;
+}
+.post-reply {
+  border: 1px solid #404348;
+  border-radius: 23px;
+  padding: 8px 13px;
+  font-size: 14px;
+}
+.post-reply:focus-within {
+  border-color: var(--accent);
+}
+.post-reply textarea {
+  min-width: 0;
+  flex: 1;
+  field-sizing: content;
+  min-height: 21px;
+  max-height: 160px;
+  resize: none;
+  outline: none;
+}
+.post-reply button {
+  color: var(--accent);
+}
+.relay-error {
+  color: #ff8985;
+  font-size: 14px;
+  overflow-wrap: anywhere;
+  white-space: pre-wrap;
+  max-height: 150px;
+  overflow: auto;
+}
+.relay-post .relay-notice,
+.relay-post .relay-error {
+  margin-top: 8px;
+  font-size: 13px;
+}
+.relay-home dialog {
+  position: fixed;
+  inset: 0;
+  margin: auto;
+  color: #f2f4f6;
+  border: 1px solid #2d3035;
+  border-radius: 20px;
+  background: #040506;
+  max-height: 92dvh;
+}
+.relay-home dialog::backdrop {
+  background: #1b2a387a;
+  backdrop-filter: blur(3px);
+}
+.relay-home .relay-preview {
+  max-width: 94vw;
+  max-height: 94dvh;
+}
+.relay-preview img {
+  max-height: 92dvh;
+  object-fit: contain;
+}
+.relay-preview button {
+  position: absolute;
+  top: 14px;
+  right: 14px;
+  background: #000b;
+  color: #fff;
+  border-radius: 50%;
+  padding: 8px;
+}
+
+.relay-rail {
+  padding: 15px 14px 30px 19px;
+}
+.relay-search {
+  display: flex;
+  align-items: center;
+  gap: 11px;
+  border: 1px solid #363940;
+  background: #121417;
+  color: #a5a9ae;
+  height: 41px;
+  border-radius: 25px;
+  padding: 0 15px;
+}
+.relay-search input {
+  width: 100%;
+  outline: none;
+  min-width: 0;
+  font-size: 14px;
+}
+.relay-search:focus-within {
+  color: white;
+  border-color: var(--accent);
+}
+.relay-rail section {
+  margin-top: 16px;
+  border: 1px solid var(--rule);
+  border-radius: 15px;
+  padding: 16px;
+}
+.relay-rail h2 {
+  margin-bottom: 8px;
+}
+.relay-rail section > .relay-text-button {
+  margin-top: 9px;
+}
+.relay-person,
+.relay-person button,
+.relay-repos > button,
+.relay-conversation {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+}
+.relay-person button:first-child {
+  text-align: left;
+  padding: 10px 0;
+  flex: 1;
+  min-width: 0;
+}
+.relay-person .agent-status {
+  margin-left: auto;
+  font-size: 13px;
+  white-space: nowrap;
+}
+.relay-person button[aria-pressed="true"] strong,
+.relay-repos button[aria-pressed="true"] {
+  color: var(--accent);
+}
+.relay-person strong {
+  font-size: 16px;
+}
+.relay-repos header h2 {
+  margin: 0;
+}
+.relay-repos header {
+  margin-bottom: 9px;
+}
+.relay-repos header button {
+  color: #90969b;
+}
+.relay-repos > button {
+  width: 100%;
+  padding: 10px 0;
+  text-align: left;
+}
+.relay-repos > button:last-child {
+  padding-bottom: 3px;
+}
+.relay-repos > button > svg:last-child {
+  margin-left: auto;
+  color: #b9bbc0;
+}
+.relay-conversation,
+.directory > .relay-person {
+  border-bottom: 1px solid var(--rule);
+  padding: 16px 23px;
+}
+.relay-conversation svg:last-child {
+  margin-left: auto;
+  color: var(--muted);
+}
+.relay-conversation:hover,
+.directory > .relay-person:hover {
+  background: var(--hover);
+}
+.relay-empty {
+  padding: clamp(60px, 14vh, 155px) 16px;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  text-align: center;
+  gap: 12px;
+}
+.relay-empty p {
+  color: #999fa6;
+  font-size: 15px;
+  max-width: 300px;
+  text-wrap: balance;
+}
+.relay-empty .blue-button {
+  margin: 7px 0 0;
+}
+.relay-home .blue-button {
+  display: block;
+  padding: 10px 20px;
+  background: var(--accent);
+  font-weight: 680;
+  border-radius: 24px;
+  color: white;
+  font-size: 15px;
+}
+.relay-empty .group-avatars {
+  display: flex;
+  margin: 0 0 5px 10px;
+}
+.group-avatars svg {
+  margin-left: -10px;
+  box-shadow: 0 0 0 3px black;
+}
+.relay-home .load-more {
+  display: block;
+  margin: 22px auto;
+}
+.relay-dialog {
+  width: min(540px, 94vw);
+  padding: 0;
+}
+.relay-composer {
+  padding: 22px;
+}
+.relay-composer header {
+  margin-bottom: 20px;
+}
+.relay-composer header button {
+  padding: 3px;
+}
+.relay-composer fieldset {
+  display: grid;
+  gap: 16px;
+  min-width: 0;
+}
+.role-list {
+  display: flex;
+  justify-content: space-around;
+  gap: 6px;
+}
+.relay-home .role-choice {
+  flex: 1;
+  display: grid;
+  justify-items: center;
+  gap: 6px;
+  padding: 10px 0 7px;
+  border: 1px solid transparent;
+  border-radius: 13px;
+  font-size: 13px;
+  color: #bbb;
+}
+.role-choice:hover {
+  background: var(--hover);
+}
+.relay-home .role-choice[aria-pressed="true"] {
+  border-color: var(--accent);
+  color: white;
+  background: #081620;
+}
+.relay-composer textarea,
+.relay-composer select {
+  background: var(--panel);
+  border: 1px solid var(--rule);
+  color: #f1f3f5;
+  padding: 11px;
+  border-radius: 12px;
+  width: 100%;
+  resize: vertical;
+  outline: none;
+}
+.relay-composer :is(textarea, select):focus {
+  border-color: var(--accent);
+}
+.relay-composer label {
+  position: relative;
+  font-size: 13px;
+  color: #a8afb8;
+  min-width: 0;
+  display: block;
+  flex: 1;
+}
+.relay-composer label select {
+  display: block;
+  appearance: none;
+  margin-top: 5px;
+  font-size: 14px;
+  text-overflow: ellipsis;
+  padding-right: 30px;
+  cursor: pointer;
+}
+.relay-composer label select + svg {
+  position: absolute;
+  bottom: 14px;
+  right: 9px;
+  width: 16px;
+  height: 16px;
+  pointer-events: none;
+}
+.relay-composer :is(.model-controls, .repo-control, .isolate) {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  min-width: 0;
+}
+.relay-composer .isolate {
+  color: #dce0e4;
+  cursor: pointer;
+  gap: 7px;
+}
+.relay-composer .folder-add {
+  align-self: end;
+  padding: 12px;
+  border-radius: 12px;
+  background: var(--panel);
+}
+.relay-composer footer {
+  border-top: 1px solid var(--rule);
+  padding-top: 17px;
+}
+@media (min-width: 1061px) and (max-width: 1180px) {
+  .relay-rail {
+    padding-left: 12px;
+    padding-right: 10px;
+  }
+  .relay-rail section {
+    padding: 14px;
+  }
+  .relay-person button {
+    gap: 9px;
+  }
+  .relay-side {
+    padding-left: 20px;
+  }
+  .relay-side nav :is(button, a) {
+    font-size: 17px;
+    gap: 14px;
+  }
+}
+@media (max-width: 1060px) {
+  .relay-grid {
+    max-width: 980px;
+    grid-template-columns: 77px minmax(0, 1fr) 288px;
+  }
+  .relay-rail {
+    padding-inline: 10px;
+  }
+  .relay-rail section {
+    padding: 13px;
+  }
+  .relay-rail .relay-person button {
+    gap: 8px;
+  }
+  .relay-side {
+    padding-inline: 0;
+    align-items: center;
+  }
+  .relay-side :is(span, strong),
+  .relay-user svg:last-child {
+    display: none;
+  }
+  .relay-side .relay-user,
+  .relay-side nav {
+    align-items: center;
+    justify-content: center;
+  }
+  .relay-side nav :is(button, a) {
+    margin: 0;
+    padding: 11px;
+  }
+  .relay-timeline .relay-new {
+    left: calc(min(100vw, 490px + 50vw) - 365px);
+  }
+}
+@media (max-width: 890px) {
+  .relay-grid {
+    max-width: 754px;
+    grid-template-columns: 77px minmax(0, 1fr);
+  }
+  .relay-rail {
+    display: none;
+  }
+  .relay-timeline .relay-new {
+    left: calc(min(100vw, 377px + 50vw) - 78px);
+  }
+}
+@media (max-width: 620px) {
+  .relay-grid {
+    display: block;
+  }
+  .relay-timeline {
+    height: 100%;
+    border: none;
+    padding-bottom: 130px;
+  }
+  .relay-side {
+    background: #000;
+    border-top: 1px solid var(--rule);
+    position: fixed;
+    bottom: 0;
+    left: 0;
+    right: 0;
+    z-index: 6;
+    padding: 4px 6px max(5px, env(safe-area-inset-bottom));
+  }
+  .relay-side .relay-brand,
+  .relay-side .relay-user,
+  .relay-side nav .optional {
+    display: none;
+  }
+  .relay-side nav {
+    flex-direction: row;
+    width: 100%;
+    justify-content: space-around;
+    gap: 0;
+  }
+  .relay-tabs {
+    height: 51px;
+  }
+  .relay-tabs > button {
+    font-size: 13px;
+    gap: 4px;
+  }
+  .relay-tabs > button:nth-child(2) {
+    flex: 1.24;
+  }
+  .relay-tabs > button[aria-pressed="true"]:after {
+    width: 53px;
+  }
+  .relay-timeline .relay-new {
+    left: auto;
+    right: 16px;
+    bottom: calc(70px + env(safe-area-inset-bottom));
+    width: 53px;
+    height: 53px;
+  }
+  .relay-post {
+    padding: 13px 12px 10px;
+    gap: 9px;
+  }
+  .post-avatar svg {
+    width: 37px;
+    height: 37px;
+  }
+  .post-state {
+    margin-left: 1px;
+    font-size: 11px;
+  }
+  .post-state:before {
+    width: 6px;
+    height: 6px;
+    margin-right: 4px;
+  }
+  .relay-post header {
+    font-size: 13px;
+    gap: 3px;
+  }
+  .post-byline strong {
+    font-size: 15px;
+  }
+  .post-text {
+    font-size: 14.5px;
+  }
+  .relay-composer {
+    padding: 16px;
+  }
+  .relay-composer footer small {
+    max-width: 130px;
+  }
+  .role-list {
+    gap: 2px;
+  }
+  .relay-home .role-choice {
+    font-size: 12px;
+  }
+  .role-choice svg {
+    width: 32px;
+    height: 32px;
+  }
+}
