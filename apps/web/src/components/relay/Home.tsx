@@ -10,6 +10,7 @@ import {
   ChevronRight,
   Home as House,
   LoaderCircle,
+  PanelsTopLeft,
   Mail,
   MessageCircle,
   Orbit,
@@ -230,7 +231,13 @@ export function RelayHome() {
                 <T>Bookmarks</T>
               </span>
             </button>
-            <Link className={styles["optional"]} to="/usage" aria-label={gt`Usage`}>
+            <Link to="/workspace" aria-label={gt`Workspace`}>
+              <PanelsTopLeft />
+              <span>
+                <T>Workspace</T>
+              </span>
+            </Link>
+            <Link to="/usage" aria-label={gt`Usage`}>
               <ChartNoAxesColumn />
               <span>
                 <T>Usage</T>

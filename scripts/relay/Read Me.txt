@@ -1,19 +1,16 @@
 Relay for Mac · Apple silicon
 
-This is a private, unofficial build based on T3 Code v0.1.18. It includes the original T3 server and a custom web frontend. It is independent of T3 Tools, Inc.
+This is a free, unofficial build based on T3 Code v0.1.18, independent of T3 Tools, Inc. The application uses your browser and a local coding server. It is not signed or notarized by Apple.
 
-1. Extract the whole Relay folder and leave the Runtime folder beside Open Relay.command. Keep this folder outside the repository you want Codex to work on.
+1. Extract the entire Relay folder and keep it together outside the repository you want to edit. Double-click Open Relay.command. Leave Terminal open while using Relay. If macOS blocks it, verify the release source before deciding whether to allow this app in System Settings → Privacy & Security.
 
-2. Double-click Open Relay.command. It serves Relay on 127.0.0.1 and opens your default browser. Keep Terminal open. The default project is the X Style Coding Harness folder under Code in your Mac home directory. The launcher stops if the folder is missing. It does not create a repository or submit a task.
+2. The default project is ~/Code/X Style Coding Harness. If it is missing, pick your project folder. In Settings → Providers → Codex, choose Set up and sign in with ChatGPT if needed. Keep the pairing link and sign-in codes private.
 
-3. Choose Set up next to Codex and sign in with ChatGPT. If Codex already shows Ready, select Start and check your account under Settings → Providers → Codex. Use the Codex CLI connection for your subscription. If installation is needed, the setup screen can install Codex for you. No API key is required for a supported ChatGPT plan. Finish login on OpenAI's page and keep any one-time links private.
+3. Click + to create a task. Check the repository and branch before submitting. Use Reply to continue that task. Workspace opens the full coding interface. Usage keeps T3’s Cost, Tokens and Limits tabs. Choose the providers you want to include when prompted.
 
-4. Click +, choose a role, check the repository path, select Codex and a model, and assign a task. To edit the folder directly, leave the separate worktree option unchecked. Supervised mode can pause an agent. Open the post in Needs you to review commands, changes or requests.
+4. When all work has finished, press Control-C in Terminal to stop the server. Closing a browser tab does not stop the server. Each clean launch checks the public HunchoBarney/AgenticSwarmHarness GitHub releases for a newer build. It downloads, verifies the checksum, and starts that build automatically. Opening again while the server is running reconnects to it.
 
-5. Use Reply underneath the agent's post to continue the same task. Open thread shows the full conversation and code changes. Chat history is stored in ~/Library/Application Support/Relay. Codex handles its own sign-in.
+The original folder stays intact. Local state lives in ~/Library/Application Support/Relay. Previous build.command launches the preceding copy for one session when the server is stopped. It leaves your data intact and does not undo code changes or database migrations.
 
-Press Control-C in the server terminal to stop Relay. Double-click the launcher to start it again. If the login link expires, run the launcher again to generate a fresh one.
-
-To add another project, use the + beside Repositories. A fresh instance can also start with a different folder passed as the launcher's first argument.
-
-The launcher is a readable shell script. This custom package has no separate Apple notarization. Use only software you trust.
+Support and release history
+https://github.com/HunchoBarney/AgenticSwarmHarness

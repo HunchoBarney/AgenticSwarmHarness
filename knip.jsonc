@@ -9,6 +9,10 @@
       // Keep vendored reference repositories outside the root project.
       "project": ["*.{js,mjs,cjs,ts,mts,cts}", ".github/**/*.cjs"],
       "entry": [
+        // Standalone upstream tools remain available without the upstream publishing workflows.
+        ".github/scripts/mirror-play-apk.cjs",
+        ".github/scripts/mobile-ios-preview-record.cjs",
+        ".github/scripts/mobile-preview-comment.cjs",
         // CodeRabbit loads its configuration by filename.
         ".coderabbit.config.ts",
         // scripts/i18n-untranslated.ts passes it to `vp lint --config`.
@@ -33,6 +37,8 @@
       // release-desktop.yml runs the desktop launch check through xvfb-run, which knip
       // does not trace.
       "entry": [
+        // Standalone upstream tools remain available without the upstream publishing workflows.
+        "smoke-cli-archive.ts",
         // These fixture scripts are injected into a browser page by path.
         "fixtures/*/*.js",
         "generate-mobile-wrapped.ts",
@@ -114,6 +120,9 @@
       // Worktree setup (scripts/setup-worktree.ts) runs this directly, and evidence
       // fixtures run under node.
       "entry": [
+        // Standalone upstream tools remain available without the upstream publishing workflows.
+        "scripts/verify-built-boot.ts",
+        "scripts/verify-eager-chunks.ts",
         "src/epubPreviewMain.tsx!",
         "src/components/wrapped/mobileWrappedEntry.tsx!",
         "src/components/wrapped/mobileWrappedUtilsShim.ts!",
@@ -141,6 +150,8 @@
     "apps/mobile": {
       // Expo loads plugins and the fingerprint config by string; Metro embeds the browser entry in the native WebView.
       "entry": [
+        // Standalone upstream tools remain available without the upstream publishing workflows.
+        "scripts/ios-release-identity.ts",
         "index.ts!",
         "fingerprint.config.js",
         "plugins/*.cjs",

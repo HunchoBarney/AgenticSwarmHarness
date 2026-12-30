@@ -1,50 +1,24 @@
 # Relay
 
-Relay is an unofficial custom frontend based on the MIT-licensed [T3 Code v0.1.18](https://github.com/pingdotgg/t3code/releases/tag/v0.1.18). It is independent of T3 Tools, Inc.
+A local feed for your coding agents. Assign a task, inspect the change and reply on the same thread. Relay is an unofficial fork based on [T3 Code v0.1.18](https://github.com/pingdotgg/t3code/releases/tag/v0.1.18). It is independent of T3 Tools, Inc.
 
-## Open the Apple silicon Mac build
+## Get Relay for Mac
 
-Extract the full Relay folder. Double-click **Open Relay.command** and leave the Terminal window open. The launcher opens the local workspace at `~/Code/X Style Coding Harness` in your default browser. It keeps its own state in `~/Library/Application Support/Relay` and listens on `127.0.0.1:39073`. Choose **Codex → Set up** on first use or **Settings → Providers → Codex** to manage the CLI's ChatGPT sign-in. Use **+** to assign the first task. Press Control-C in Terminal to stop the server.
+**[Download Relay for Apple silicon](https://github.com/HunchoBarney/AgenticSwarmHarness/releases/latest/download/Relay-Mac.zip)** · [Releases and checksums](https://github.com/HunchoBarney/AgenticSwarmHarness/releases)
 
-To assemble a new copy, put the two files in `scripts/relay` beside a `Runtime` directory containing the extracted official [T3 v0.1.18 macOS arm64 CLI](https://github.com/pingdotgg/t3code/releases/tag/v0.1.18). In that private copy, replace `Runtime/client` with the web build below. Preserve executable permissions, symlinks and license notices. Never package runtime state or account information.
+1. Extract the whole folder outside your coding project. Double-click **Open Relay.command** and keep Terminal open. This free launcher serves the app in your browser. It has no Apple Developer ID signature or notarization.
+2. Relay opens `~/Code/X Style Coding Harness` by default. If that folder is missing, choose another project. The server binds to `127.0.0.1:39073`. Treat the one-time browser link as private.
+3. In **Settings → Providers → Codex**, use **Set up** and sign in with ChatGPT. Confirm the repository, model and permissions when assigning your first task with **+**.
+4. **Reply** continues the original thread. **Workspace** opens the full coding interface with projects, drafts, terminal, Git review and tools. **Usage** keeps the upstream Cost, Tokens and Limits views. You control which providers can supply local usage history. Reported metrics depend on the provider.
 
-## Use the desktop frontend
+The feed currently uses role presets. Messages indexes task threads. Shared SwarmChat rooms and persistent agent identities are planned. The browser build uses the original server. Native desktop-only features still require the desktop client.
 
-In a checkout with [Vite+](https://viteplus.dev/guide/) installed, run the following commands.
+## Updates and data
 
-```sh
-vp i
-cd apps/web
-vp build
-```
+When your work is done, press Control-C in Terminal to stop Relay. The next launch checks this repository’s latest public release. Opening the launcher again while the server is active reconnects to it. Updates never stop a running agent.
 
-In a compatible T3 Code desktop release, select **View → Use Custom Frontend** and choose the resulting `apps/web/dist` folder. If using the prebuilt archive, extract it first and choose the folder containing `index.html`. Only trust builds you control. **View → Restore Bundled Frontend** switches back.
+The launcher trusts this repository’s release publishers. It fetches a small manifest over HTTPS, checks the full ZIP against the recorded SHA-256, checks the build and revision, and preflights the server before switching. This is a checksum check, with no independent code signature. Failed checks and offline startup leave the installed copy usable. Keep the original folder. The **Previous build.command** shortcut opens an earlier copy for one session. To skip a network check, run `bash "Open Relay.command" --offline` from that folder.
 
-## Run a private local server
+Local data, including usage preferences and thread history, stays under `~/Library/Application Support/Relay`. Only the `updates` subdirectory is managed by the updater. Browser preferences stay on the same local origin. Provider authentication remains local. An older application build cannot reverse Git changes or a database migration. Back up local state before changing the underlying server version.
 
-With a recent Node installed and the web app built, run this from the repository root. Pick an unused data directory for this installation and a project directory you intend to work in.
-
-```sh
-node apps/server/src/bin.ts --base-dir "$HOME/.relay" --host 127.0.0.1 --port 3773 --no-browser --auto-bootstrap-project-from-cwd /path/to/project
-```
-
-Use the one-time pairing URL printed in that terminal. Keep the server running. To pair again, run `node apps/server/src/bin.ts pair --base-dir "$HOME/.relay"`. Sign in with an installed coding provider on the host or via Settings. The desktop and server options above are independent.
-
-## Work from Home
-
-- Use **+** to choose an agent, project, provider and model. Pixel, Atlas, Scout and Ember are role presets. Each task starts a new supervised T3 thread. To work in parallel, select **Use a separate worktree** in a Git project.
-- **Reply** sends to the original thread. Follow-ups sent during a running turn are queued. **Needs you** surfaces agent questions and approvals. Single-choice answers work inline. Open the full thread for command approvals, multi-part questions, terminal and review tools.
-- The feed shows the latest update per visible thread. Select the agent to filter, or the repository to see its tasks. Search matches task titles, agent names, projects, branches and models. Bookmarks are local to this browser.
-- An agent can attach a screenshot or include a local Markdown image in its reply. Rendering depends on the host's file access and the provider's output. External images are never loaded automatically from the feed.
-- **Messages** opens existing task conversations. **Usage** opens the original usage view. **Settings** manages the connected providers. The first version does not implement shared multi-agent chat rooms.
-
-## Development
-
-Use an isolated data directory and skip copying existing user data.
-
-```sh
-T3CODE_HOME="$PWD/.t3" vp run dev --no-seed
-vp test run packages/client-runtime/src/relayFeed.test.ts
-```
-
-The development Replay provider simulates turns. Select an authenticated coding provider to run real tasks. Never commit local state, pairing links, or provider credentials.
+[Development and releases](RELAY.md) · [Upstream documentation](UPSTREAM.md) · [MIT license](LICENSE) · [Trademark policy](TRADEMARK.md)
