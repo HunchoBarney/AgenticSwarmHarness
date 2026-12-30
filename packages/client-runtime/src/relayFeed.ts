@@ -226,7 +226,12 @@ export function discussionTurn(input: {
                 : {}),
             },
             ...(input.newWorktreeRoot
-              ? { prepareWorktree: { projectCwd: input.newWorktreeRoot, requireWorktree: true } }
+              ? {
+                  prepareWorktree: {
+                    projectCwd: input.newWorktreeRoot,
+                    baseBranch: checkout.branch ?? "HEAD",
+                  },
+                }
               : {}),
           },
         }),
@@ -299,6 +304,32 @@ export function activityTime(
   );
 }
 
+// The input is one project's newest-first feed. Group IDs, not titles, identify
+// the same discussion. Manually grouped T3 threads remain independent posts.
+export function feedConversations<T extends Pick<EnvironmentThreadShell, "id" | "group">>(
+  entries: readonly T[],
+  links: Readonly<Record<string, string>> = {},
+) {
+  const groups = new Map<string, T[]>();
+  const rows: T[][] = [];
+  for (const entry of entries) {
+    const id = links[entry.id] ?? entry.group?.id;
+    if (!id?.startsWith("relay-")) {
+      rows.push([entry]);
+      continue;
+    }
+    const row = groups.get(id);
+    if (row) row.push(entry);
+    else {
+      const first = [entry];
+      groups.set(id, first);
+      rows.push(first);
+    }
+  }
+  for (const row of groups.values()) row.reverse();
+  return rows;
+}
+
 export function relayPost(data: Pick<OrchestrationV2ThreadProjection, "messages" | "turnItems">) {
   const last = data.messages.findLast((m) => m.role === "assistant" && m.text.trim());
   const latest = data.messages.findLast((m) => m.role !== "system");
@@ -339,4 +370,29 @@ export function relayPost(data: Pick<OrchestrationV2ThreadProjection, "messages"
       data.messages.filter((m) => m.role === "user" && !m.senderThreadId).length - 1,
     ),
   };
+}
+
+// Use the project's own opening paragraph. This is plain text: opening Home
+// must never request external badge images or execute repository markup.
+export function readmeSummary(source: string) {
+  const lines = source
+    .slice(0, 8192)
+    .replace(/\r\n?/g, "\n")
+    .replace(/^---\n[\s\S]*?\n---\n/, "")
+    .replace(/<!--[\s\S]*?-->/g, "")
+    .split("\n");
+  const text: string[] = [];
+  for (const line of lines) {
+    if (/^\s*(?:##\s|```|~~~)/.test(line)) break;
+    if (!line.trim() && text.length) break;
+    if (/^\s*(?:#|[-=>|]|!\[|\[!\[|<)/.test(line)) continue;
+    const clean = line
+      .replace(/!\[[^\]]*\]\([^)]+\)/g, "")
+      .replace(/\[([^\]]+)\]\([^)]+\)/g, "$1")
+      .replace(/<[^>]+>|[*`]/g, "")
+      .trim();
+    if (clean) text.push(clean);
+  }
+  const summary = text.join(" ");
+  return summary.length > 180 ? summary.slice(0, 179).trimEnd() + "…" : summary;
 }

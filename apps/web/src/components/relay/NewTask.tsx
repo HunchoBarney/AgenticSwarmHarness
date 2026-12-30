@@ -72,6 +72,7 @@ export function NewTask({
   projects,
   initialProject,
   initialAgent,
+  initialText = "",
   inline = false,
   close,
   assigned,
@@ -79,13 +80,14 @@ export function NewTask({
   projects: readonly EnvironmentProject[];
   initialProject: string;
   initialAgent?: RelayAgent;
+  initialText?: string;
   inline?: boolean;
   close?: () => void;
   assigned: (key: string) => void;
 }) {
   const gt = useGT();
   const input = useRef<HTMLTextAreaElement>(null);
-  const [prompt, setPrompt] = useState(initialAgent ? "@" + initialAgent.name + " " : "");
+  const [prompt, setPrompt] = useState(initialAgent ? "@" + initialAgent.name + " " : initialText);
   const mentioned = relayMentions(prompt);
   const threads = useQuietThreadShells();
   const fileInput = useRef<HTMLInputElement>(null);
@@ -166,7 +168,7 @@ export function NewTask({
           projectId: project.id,
           modelSelection: selection,
           runtimeMode: mode,
-          branch: null,
+          branch: isolated ? (checkout?.refName ?? null) : null,
           worktreePath: null,
           interactionMode: plan ? "plan" : "default",
         },

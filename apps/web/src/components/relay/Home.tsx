@@ -1,7 +1,7 @@
 import styles from "./home.module.css";
 import { T, useGT } from "gt-react";
 import { Link } from "@tanstack/react-router";
-import { use, useState, useRef } from "react";
+import { Fragment, use, useState, useRef } from "react";
 import * as Schema from "effect/Schema";
 import {
   ArrowLeft,
@@ -9,7 +9,7 @@ import {
   Bookmark,
   Blocks,
   ChartNoAxesColumn,
-  Check,
+  PanelRightOpen,
   ChevronDown,
   ChevronRight,
   Home as House,
@@ -29,6 +29,7 @@ import {
   assignedAgent,
   assistant,
   feedStatus,
+  feedConversations,
   relayAgents,
   type RelayAgent,
 } from "@t3tools/client-runtime/relay-feed";
@@ -57,9 +58,11 @@ import { WorkspacePageHeader } from "../WorkspacePageHeader";
 import { Button } from "../ui/button";
 import { ProjectFavicon } from "../ProjectFavicon";
 import { useRelayLabels, Avatar } from "./Identity";
+import { Dashboard, type Panel, type SideDraft } from "./Dashboard";
 import { ConnectedApps } from "./ConnectedApps";
 import { NewTask } from "./NewTask";
 import { projectKey, selectRelayProject, useRelayProjectKey } from "./project";
+import { useDiscussionLinks } from "./DiscussionHost";
 import { Post } from "./Post";
 
 type View = "Home" | "needs-you" | "Bookmarks" | "Messages" | "Agents";
@@ -99,13 +102,27 @@ export function RelayHome() {
   });
   const machine = current?.environmentId ?? primary?.environmentId;
   const repo = current ? projectKey(current) : "";
+  const links = useDiscussionLinks(repo);
+  function conversationId(t: EnvironmentThreadShell) {
+    return links[t.id] ?? (t.group?.id.startsWith("relay-") ? t.group.id : undefined);
+  }
   const [view, setView] = useState<View>("Home");
   const [agentName, setAgentName] = useState("");
   const [query, setQuery] = useState("");
   const [conversation, setConversation] = useState("");
   const [limit, setLimit] = useState(20);
   const [saved, setSaved] = useLocalStorage("relay.bookmarks.v1", [], bookmarkSchema);
-  const [composer, setComposer] = useState<RelayAgent | null>(null);
+  const [composer, setComposer] = useState<RelayAgent | string | null>(null);
+  const [desk, setDesk] = useState<{ repo: string; panel: Panel; visible: boolean } | null>(null);
+  const activeDesk = desk?.repo === repo ? desk : null;
+  const panel = activeDesk?.panel ?? { tab: "overview" as const };
+  const [searching, setSearching] = useState(false);
+  function reveal(next: Panel) {
+    setDesk({ repo, panel: next, visible: true });
+  }
+  function closePanel() {
+    setDesk({ repo, panel, visible: false });
+  }
   const scroller = useRef<HTMLDivElement>(null);
   const threads = all
     .filter(
@@ -142,12 +159,16 @@ export function RelayHome() {
   function show(next: View, name = "") {
     setView(next);
     setAgentName(name);
+    setSearching(false);
     setQuery("");
     setConversation("");
     setLimit(20);
     scroller.current?.scrollTo(0, 0);
   }
   function selectProject(key: string) {
+    if (key !== repo) {
+      setDesk(null);
+    }
     selectRelayProject(key);
     show("Home");
   }
@@ -158,7 +179,7 @@ export function RelayHome() {
   function toggleAgent(name: string) {
     show("Home", agentName === name ? "" : name);
   }
-  function agentRow(agent: RelayAgent, full = false) {
+  function agentRow(agent: RelayAgent) {
     const tasks = threads.filter((t) => agentOf(t) === agent.name);
     const status = tasks.some((t) => feedStatus(t) === "needs-you")
       ? "needs-you"
@@ -177,21 +198,47 @@ export function RelayHome() {
             {labels[status]}
           </span>
         </button>
-        {full && (
-          <Button
-            onClick={() => setComposer(agent)}
-            aria-label={gt`Mention ${{ name: agent.name }}`}
-            size="icon-sm"
-            variant="ghost"
-          >
-            <Plus />
-          </Button>
-        )}
+        <Button
+          onClick={() => setComposer(agent)}
+          aria-label={gt`Mention ${{ name: agent.name }}`}
+          size="icon-sm"
+          variant="ghost"
+        >
+          <Plus />
+        </Button>
       </div>
+    );
+  }
+  function post(t: EnvironmentThreadShell, side?: SideDraft, connected = false) {
+    const key = keyOf(t);
+    return (
+      <Post
+        key={key}
+        thread={t}
+        repository={current ?? undefined}
+        project={current?.title ?? gt`Workspace`}
+        filter={(name) => {
+          toggleAgent(name);
+          if (side) closePanel();
+        }}
+        side={side}
+        groupId={conversationId(t)}
+        connected={connected}
+        reviewChanges={() => reveal({ tab: "changes", thread: t.id })}
+        openPanel={() => reveal({ tab: "thread", thread: t.id })}
+        conversation={Boolean(side || activeChat)}
+        bookmarked={saved.includes(key)}
+        toggleBookmark={() =>
+          setSaved((prev) =>
+            prev.includes(key) ? prev.filter((id) => id !== key) : [...prev, key],
+          )
+        }
+      />
     );
   }
   const hasFilters = Boolean(agentName || search);
   const home = view === "Home";
+  const timeline = home ? feedConversations(entries, links) : entries.map((t) => [t]);
   return (
     <>
       {sidebar(
@@ -276,7 +323,13 @@ export function RelayHome() {
       )}
       <SidebarInset className="h-dvh min-h-0 overflow-hidden" aria-label={gt`Relay`}>
         <div className={styles["relay-home"]}>
-          <div className={styles["relay-grid"]}>
+          <div
+            className={styles["relay-grid"]}
+            data-panel={
+              !current || activeDesk?.visible === false ? "hidden" : activeDesk ? "open" : "auto"
+            }
+            data-detail={Boolean(panel.path || panel.tab === "thread")}
+          >
             <section className={styles["feed"]}>
               <WorkspacePageHeader electron={isElectron} className="border-b border-border">
                 {(!home || hasFilters) && (
@@ -325,7 +378,57 @@ export function RelayHome() {
                     {!current && <T>Add repository</T>}
                   </Button>
                 </div>
+                <Button
+                  variant="ghost"
+                  size="icon-sm"
+                  aria-label={gt`Search tasks`}
+                  aria-pressed={searching}
+                  onClick={() => {
+                    setSearching(!searching);
+                    setQuery("");
+                  }}
+                >
+                  <Search />
+                </Button>
+                {current && (
+                  <div className={styles["open-panel"]}>
+                    <Button
+                      variant="ghost"
+                      size="icon-sm"
+                      aria-label={gt`Repository dashboard`}
+                      onClick={() => reveal(panel)}
+                    >
+                      <PanelRightOpen />
+                    </Button>
+                  </div>
+                )}
               </WorkspacePageHeader>
+              {searching && (
+                <div className="shrink-0 border-b border-border px-4">
+                  {" "}
+                  <label className={styles["relay-search"]}>
+                    <Search size={15} />
+                    <input
+                      type="search"
+                      onKeyDown={(e) => {
+                        if (e.key === "Escape") {
+                          setSearching(false);
+                          setQuery("");
+                        }
+                      }}
+                      aria-label={gt`Search tasks`}
+                      placeholder={gt`Search`}
+                      value={query}
+                      onChange={(e) => {
+                        setQuery(e.target.value);
+                        setView("Home");
+                        setLimit(20);
+                        scroller.current?.scrollTo(0, 0);
+                      }}
+                    />
+                  </label>
+                </div>
+              )}
               <div className={styles["relay-timeline"]} ref={scroller}>
                 <div className={styles["timeline-inner"]}>
                   <div hidden={!home}>
@@ -346,9 +449,7 @@ export function RelayHome() {
                     </div>
                   )}
                   {view === "Agents" ? (
-                    <div className={styles["directory"]}>
-                      {relayAgents.map((a) => agentRow(a, true))}
-                    </div>
+                    <div className={styles["directory"]}>{relayAgents.map((a) => agentRow(a))}</div>
                   ) : !loaded && !entries.length ? (
                     <div className={styles["relay-empty"]}>
                       <LoaderCircle className="animate-spin" size={16} />
@@ -367,7 +468,8 @@ export function RelayHome() {
                               : gt`Agent updates will appear here.`}
                     </div>
                   ) : (
-                    entries.slice(0, limit).map((t) => {
+                    timeline.slice(0, limit).map((bundle) => {
+                      const t = bundle[0]!;
                       const key = keyOf(t);
                       return view === "Messages" && !activeChat ? (
                         <button
@@ -386,24 +488,15 @@ export function RelayHome() {
                           <MessageCircle size={16} />
                         </button>
                       ) : (
-                        <Post
-                          key={key}
-                          thread={t}
-                          repository={current ?? undefined}
-                          project={current?.title ?? gt`Workspace`}
-                          filter={toggleAgent}
-                          conversation={Boolean(activeChat)}
-                          bookmarked={saved.includes(key)}
-                          toggleBookmark={() =>
-                            setSaved((prev) =>
-                              prev.includes(key) ? prev.filter((id) => id !== key) : [...prev, key],
-                            )
-                          }
-                        />
+                        <Fragment key={home ? (conversationId(t) ?? key) : key}>
+                          {bundle.map((entry, index) =>
+                            post(entry, undefined, index < bundle.length - 1),
+                          )}
+                        </Fragment>
                       );
                     })
                   )}
-                  {view !== "Agents" && entries.length > limit && (
+                  {view !== "Agents" && timeline.length > limit && (
                     <button className={styles["load-more"]} onClick={() => setLimit(limit + 20)}>
                       <T>Show more</T>
                     </button>
@@ -411,64 +504,24 @@ export function RelayHome() {
                 </div>
               </div>
             </section>
-            <aside className={styles["relay-rail"]}>
-              <label className={styles["relay-search"]}>
-                <Search size={15} />
-                <input
-                  type="search"
-                  aria-label={gt`Search tasks`}
-                  placeholder={gt`Search`}
-                  value={query}
-                  onChange={(e) => {
-                    setQuery(e.target.value);
-                    setView("Home");
-                    setLimit(20);
-                    scroller.current?.scrollTo(0, 0);
+            {current && activeDesk?.visible !== false && (
+              <aside className={styles["relay-rail"]} aria-label={gt`Repository dashboard`}>
+                <Dashboard
+                  key={repo}
+                  project={current}
+                  threads={threads}
+                  panel={panel}
+                  show={reveal}
+                  close={closePanel}
+                  renderThread={post}
+                  ask={setComposer}
+                  allAgents={() => {
+                    show("Agents");
+                    closePanel();
                   }}
                 />
-              </label>
-              <section>
-                <h2>
-                  <T>Your agents</T>
-                </h2>
-                {relayAgents.slice(0, 4).map((a) => agentRow(a))}
-                <button className={styles["relay-text-button"]} onClick={() => show("Agents")}>
-                  <T>Show all</T>
-                </button>
-              </section>
-              <section className={styles["relay-repos"]}>
-                <header>
-                  <h2>
-                    <T>Repositories</T>
-                  </h2>
-                  <Button
-                    size="icon-sm"
-                    variant="ghost"
-                    aria-label={gt`Add project`}
-                    onClick={addRepository}
-                  >
-                    <Plus />
-                  </Button>
-                </header>
-                {projects.map((p) => (
-                  <button
-                    key={projectKey(p)}
-                    aria-pressed={repo === projectKey(p)}
-                    aria-description={p.workspaceRoot}
-                    onClick={() => selectProject(projectKey(p))}
-                  >
-                    <ProjectFavicon project={p} className="size-3.5 shrink-0" />
-                    <span>{p.title}</span>
-                    {repo === projectKey(p) && <Check size={14} />}
-                  </button>
-                ))}
-                {!projects.length && (
-                  <button onClick={addRepository}>
-                    <T>Add repository</T>
-                  </button>
-                )}
-              </section>
-            </aside>
+              </aside>
+            )}
           </div>
           {apps && machine && (
             <ConnectedApps
@@ -479,7 +532,9 @@ export function RelayHome() {
           )}
           {composer && (
             <NewTask
-              initialAgent={composer}
+              {...(typeof composer === "string"
+                ? { initialText: composer }
+                : { initialAgent: composer })}
               initialProject={repo}
               projects={projects}
               close={() => setComposer(null)}

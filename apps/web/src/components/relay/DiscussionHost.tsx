@@ -3,7 +3,7 @@ import { useEffect } from "react";
 import * as Schema from "effect/Schema";
 import { useGT } from "gt-react";
 import { EnvironmentId, MessageId, ProjectId, ThreadId } from "@t3tools/contracts/baseSchemas";
-import { scopeThreadRef } from "@t3tools/client-runtime/environment";
+import { scopedProjectKey, scopeThreadRef } from "@t3tools/client-runtime/environment";
 import type { EnvironmentThreadShell } from "@t3tools/client-runtime/state/shell";
 import {
   appendUpdate,
@@ -78,6 +78,14 @@ export function useDiscussions() {
   return useLocalStorage(key, [], Active)[0];
 }
 
+// T3 leaves the group off the shell when workspace grouping is disabled.
+// Remember only the IDs of confirmed handoffs, independently of that preference.
+const Links = Schema.Record(Schema.String, Schema.String);
+const linkKey = (repo: string) => "relay.links.v1." + repo;
+export function useDiscussionLinks(repo: string) {
+  return useLocalStorage(linkKey(repo), {}, Links)[0];
+}
+
 type Launch = Omit<
   Parameters<typeof discussionTurn>[0],
   "createdAt" | "threadId" | "messageId" | "resume" | "groupId"
@@ -85,11 +93,12 @@ type Launch = Omit<
   environmentId: EnvironmentId;
   resume?: ThreadId | undefined;
   previous?: Pending;
+  parent?: { id: ThreadId; groupId?: string | undefined };
 };
 export function useStartDiscussion() {
   const start = useOrchestrationCommand(startComposerTurn, { reportFailure: false });
-  return async function launch({ environmentId, previous, resume, ...task }: Launch) {
-    const groupId = previous?.groupId ?? "relay-" + randomUUID();
+  return async function launch({ environmentId, previous, parent, resume, ...task }: Launch) {
+    const groupId = previous?.groupId ?? parent?.groupId ?? "relay-" + randomUUID();
     const threadId = resume ?? newThreadId();
     const messageId = newMessageId();
     const input = discussionTurn({
@@ -101,6 +110,21 @@ export function useStartDiscussion() {
       resume: !!resume,
     });
     const result = await start({ environmentId, input });
+    const from = previous?.threadId ?? parent?.id;
+    if (result._tag !== "Failure" && from && from !== threadId) {
+      const repo = scopedProjectKey({ environmentId, projectId: task.checkout.projectId });
+      writeLocalStorageValue(
+        linkKey(repo),
+        (links) => ({
+          ...links,
+          [from]: groupId,
+          [threadId]: groupId,
+        }),
+        {},
+        Links,
+        { keepRejected: true },
+      );
+    }
     if (result._tag !== "Failure" && task.room.remaining > 0) {
       remember({
         environmentId,

@@ -11,7 +11,15 @@ A local feed for your coding agents. Assign a task, inspect the change and reply
 3. Relay opens `~/Code/X Style Coding Harness` by default. If that directory is missing, choose another project. In **Settings → Providers → Codex**, use **Set up** and sign in with ChatGPT. Review the repository, model and permissions before posting.
 4. **Reply** continues the original thread. **Workspace** opens the full coding interface with projects, drafts, terminal, Git review and tools. **Usage** keeps the upstream Cost, Tokens and Limits views. You control which providers can supply local usage history. Reported metrics depend on the provider.
 
+## Reviewing a repository on Home
+
+Choose a repository in the header. **Overview** shows its README introduction when available, the current branch, changes and recent agent work. Select the commit ID to inspect the latest commit. **Files** searches the checkout and opens source previews. **Changes** opens a file-by-file diff.
+
+Select the text of a post or a row under **Agent activity** to reply beside the feed. The icons below a post let you reply, review changes in its checkout, open the full workspace thread or bookmark it. The **…** menu shows the project, branch and model. Files and Changes follow that thread’s worktree. **Ask about this file** adds its path to your reply, or starts a new draft when no thread is open. Return to Overview to see the main checkout. Side drafts stay in memory while the panel is open for that repository.
+
 ## Working together on Home
+
+Home connects related agent updates in reading order. Relay keeps a local index of thread IDs for new handoffs, including when T3 workspace groups are off. Each conversation has its own history in T3.
 
 Post a request without a name to open the floor. Relay gives an available peer the first turn. That peer can do the work, pass, or ask a specific teammate for help. A second peer sees the result by default. The eight peers have equal capabilities and no fixed jobs. Each works in a separate T3 thread, in sequence in the same checkout.
 

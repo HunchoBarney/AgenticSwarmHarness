@@ -1,3 +1,4 @@
+import * as DateTime from "effect/DateTime";
 import styles from "./home.module.css";
 import { T, useGT } from "gt-react";
 import { Link } from "@tanstack/react-router";
@@ -6,9 +7,13 @@ import {
   BadgeCheck,
   Bookmark,
   ChevronRight,
+  Ellipsis,
   ExternalLink,
+  FileDiff,
+  UserRound,
   GitBranch,
   MessageCircle,
+  PanelRightOpen,
   Send,
   X,
 } from "lucide-react";
@@ -37,9 +42,12 @@ import { useOrchestrationCommand } from "../../state/use-orchestration-command";
 import { useAssetUrlState } from "../../assets/assetUrls";
 import { newMessageId } from "../../lib/utils";
 import { PullRequestGlyph } from "../pullRequest/pullRequestIcons";
-import { RelativeTime } from "../RelativeTime";
+import { PostText, PostTime } from "./PostText";
+import { Menu, MenuPopup, MenuItem, MenuSeparator, MenuTrigger } from "../ui/menu";
+import { SharedTooltipTrigger } from "../ui/shared-tooltip";
 import { Button } from "../ui/button";
 import { ReplyTools, useComposerChoices } from "./ComposerTools";
+import type { SideDraft } from "./Dashboard";
 import { MentionInput } from "./MentionInput";
 import { stopDiscussion, useStartDiscussion, useDiscussions } from "./DiscussionHost";
 import { useRelayLabels, Avatar } from "./Identity";
@@ -50,6 +58,11 @@ type CardProps = {
   repository: EnvironmentProject | undefined;
   bookmarked: boolean;
   conversation: boolean;
+  side: SideDraft | undefined;
+  groupId: string | undefined;
+  connected: boolean;
+  reviewChanges: () => void;
+  openPanel: () => void;
   toggleBookmark: () => void;
   filter: (name: string) => void;
 };
@@ -61,7 +74,9 @@ export function Post(props: CardProps) {
   const element = useRef<HTMLElement>(null);
   const [visible, setVisible] = useState(false);
   const [writing, setWriting] = useState(props.conversation);
-  const [draft, setDraft] = useState("");
+  const [inlineDraft, setInlineDraft] = useState("");
+  const draft = props.side?.value ?? inlineDraft;
+  const setDraft = props.side?.edit ?? setInlineDraft;
   const [choices, change] = useComposerChoices();
   const [notice, setNotice] = useState("");
   const [error, setError] = useState("");
@@ -128,10 +143,16 @@ export function Post(props: CardProps) {
     return () => window.clearTimeout(timer);
   }, [notice]);
   const excerpt = question?.question ?? post?.text ?? "";
-  const [expanded, setExpanded] = useState(props.conversation);
-  const history = expanded
+  const latestRequest = projection?.messages.findLast(
+    (m) => m.role === "user" && !m.senderThreadId,
+  );
+  const history = props.conversation
     ? projection?.messages.filter(
-        (m) => m.role !== "system" && m.text.trim() && m.id !== post?.revision,
+        (m) =>
+          m.role !== "system" &&
+          m.text.trim() &&
+          m.id !== post?.revision &&
+          !(m === latestRequest && (post?.followUp || !post?.revision)),
       )
     : null;
   const startPeer = useStartDiscussion();
@@ -143,7 +164,7 @@ export function Post(props: CardProps) {
   );
   const original = projection?.messages.find((m) => m.role === "user" && !m.senderThreadId);
   const shared = original && agent ? readTask(original.text) : null;
-  const allowMentions = !simple && !props.conversation;
+  const allowMentions = !simple && (!props.conversation || !!props.side);
   const addressed = allowMentions ? relayMentions(draft) : [];
   const peerReply = addressed.some((recipient) => recipient !== agent?.name);
   const waitForPeers = peerReply && (!!exchange || working);
@@ -174,6 +195,7 @@ export function Post(props: CardProps) {
           : peerReply
             ? await startPeer({
                 environmentId,
+                parent: { id: thread.id, groupId: props.groupId },
                 room: openDiscussion(value, []),
                 resume: addressed[0] === agent?.name ? threadId : undefined,
                 request: value,
@@ -214,268 +236,358 @@ export function Post(props: CardProps) {
     setPending(false);
     busy.current = false;
   }
+  const replyContext =
+    !props.conversation && latestRequest && latestRequest !== original && !post?.followUp
+      ? readTask(latestRequest.text).request
+      : null;
+  const content = excerpt || (post?.image ? "" : shared?.request || title);
+  const openSide = gt`Open side thread for ${{ name }}`;
+  const openWorkspace = gt`Open thread ${{ title }}`;
+  const bookmarkLabel = bookmarked ? gt`Remove bookmark` : gt`Bookmark`;
+  const replyLabel = gt`Reply to ${{ name }}`;
+  const collapsed = !props.side && content.length > 420;
   return (
-    <article className={styles["relay-post"]} ref={element}>
-      <button
-        className={styles["post-avatar"]}
-        aria-label={gt`Filter by ${{ name }}`}
-        onClick={() => filter(name)}
-      >
-        <Avatar agent={agent ?? assistant} />
-      </button>
-      <div className={styles["post-body"]}>
-        <header>
-          <button className={styles["post-byline"]} onClick={() => filter(name)}>
-            <strong>{name}</strong>
-            {agent && (
-              <BadgeCheck
-                size={15}
-                fill="var(--primary)"
-                stroke="var(--primary-foreground)"
-                strokeWidth={2.5}
-              />
+    <article
+      className={styles["relay-post"]}
+      ref={element}
+      data-side={Boolean(props.side)}
+      data-connected={props.connected}
+    >
+      {history?.map((m) => {
+        const own = m.role === "user" && !m.senderThreadId;
+        const text = own && agent ? readTask(m.text).request : m.text;
+        return (
+          <div className={styles["post-history"]} key={m.id}>
+            {own ? (
+              <span className={styles["post-you"]}>
+                <UserRound size={17} />
+              </span>
+            ) : (
+              <Avatar agent={agent ?? assistant} size={30} />
             )}
-            <span>@{agent?.handle ?? "agent"}</span>
-          </button>
-          <span>·</span>
-          <time dateTime={activityTime(thread)}>
-            <RelativeTime timestamp={activityTime(thread)} />
-          </time>
-          {state !== "completed" && (
-            <span className={styles["post-state"]} data-status={state}>
-              {labels[state]}
-            </span>
-          )}
-          <Link className={styles["post-open"]} {...link} aria-label={gt`Open thread ${{ title }}`}>
-            <ChevronRight size={18} />
-          </Link>
-        </header>
-        <div className={styles["post-content"]}>
-          {excerpt && (
-            <button
-              className={styles["post-title"]}
-              aria-expanded={expanded}
-              onClick={() => setExpanded(!expanded)}
-            >
-              {title}
-            </button>
-          )}
-          {shared?.context && (
-            <details className={styles["prior-posts"]}>
-              <summary>
-                <T>Earlier posts</T>
-              </summary>
-              <div>{shared.context}</div>
-            </details>
-          )}
-          {history?.map((m) => {
-            const own = m.role === "user" && !m.senderThreadId;
-            const text = own && agent ? readTask(m.text).request : m.text;
-            if (
-              (own && text === title) ||
-              (post?.followUp && m === history.at(-1) && text === post.followUp)
-            )
-              return null;
-            return (
-              <div className={styles["post-followup"]} key={m.id}>
-                <strong>{own ? gt`You` : name}</strong> {text}
-              </div>
-            );
-          })}
-          <div className={styles["post-text"]}>
-            {excerpt ? (expanded ? excerpt : excerpt.slice(0, 420)) : title}
-            {excerpt.length > 420 && (
-              <button
-                className={styles["relay-text-button"]}
-                onClick={() => setExpanded(!expanded)}
-              >
-                {expanded ? gt` Show less` : gt`… Show more`}
-              </button>
-            )}
-          </div>
-          {post?.followUp && (
-            <div className={styles["post-followup"]}>
-              <strong>
-                <T>You</T>
-              </strong>{" "}
-              {post.followUp}
+            <div className="min-w-0 flex-1">
+              <header>
+                <strong>{own ? gt`You` : name}</strong>
+                <span>·</span>
+                <PostTime timestamp={DateTime.formatIso(m.createdAt)} />
+              </header>
+              <PostText text={text} />
+              {m === original && shared?.context && (
+                <details className={styles["prior-posts"]} open={shared.context.length < 420}>
+                  <summary>
+                    <T>Earlier posts</T>
+                  </summary>
+                  <PostText text={shared.context} />
+                </details>
+              )}
             </div>
-          )}
-          {(state === "failed" || state === "limited") && (
-            <p className={styles["relay-error"]} role="alert">
-              {thread.runtime?.lastError ??
-                thread.source.lastError ??
-                gt`This run failed. Open the thread to review the error.`}{" "}
-              <Link className={styles["relay-text-button"]} to="/settings/providers">
-                <T>Provider settings</T>
-              </Link>
-            </p>
-          )}
-        </div>
-        {post?.image && image._tag === "Failure" && (
-          <Link
-            className={styles["relay-text-button"] + " " + styles["relay-attachment-error"]}
-            {...link}
-          >
-            {image.reason === "missing-file-access"
-              ? gt`File access required`
-              : gt`Preview unavailable`}{" "}
-            <T>· Open thread</T>
-          </Link>
-        )}
-        {image._tag === "Success" && (
-          <>
-            <button
-              className={styles["post-media"]}
-              aria-label={gt`Enlarge screenshot`}
-              onClick={() => preview.current?.showModal()}
-            >
-              <img alt={title} src={image.url} />
-            </button>
-            <dialog
-              ref={preview}
-              className={styles["relay-preview"]}
-              onClick={() => preview.current?.close()}
-            >
-              <button aria-label={gt`Close preview`}>
-                <X />
-              </button>
-              <img src={image.url} alt={title} />
-            </dialog>
-          </>
-        )}
-        {simple && !review && question.options.length > 0 && (
-          <div className={styles["relay-choices"]}>
-            {question.options.map((opt) => (
-              <button
-                disabled={!online || pending}
-                type="button"
-                aria-description={opt.description}
-                key={opt.value ?? opt.label}
-                onClick={() => void send(opt.value ?? opt.label)}
-              >
-                {opt.label}
-              </button>
-            ))}
           </div>
-        )}
-        {review ? (
-          <Link className={styles["relay-review"]} {...link}>
-            {thread.hasPendingApprovals ? gt`Review approval` : gt`Open request`}{" "}
-            <ChevronRight size={16} />
-          </Link>
-        ) : null}
-        {showInput && (
-          <form
-            className={styles["post-reply"]}
-            onSubmit={(e) => {
-              e.preventDefault();
-              void send(draft);
-            }}
-          >
-            <MentionInput
-              mentions={allowMentions}
-              rows={1}
-              ref={input}
-              value={draft}
-              placeholder={gt`Reply to ${{ name }}…`}
-              aria-label={gt`Reply to ${{ name }}`}
-              disabled={pending}
-              onValue={setDraft}
-              onKeyDown={(e) => {
-                if (e.key === "Escape") setWriting(false);
-                if (e.key === "Enter" && !e.shiftKey && !e.nativeEvent.isComposing) {
-                  e.preventDefault();
-                  void send(draft);
-                }
-              }}
-            />
-            <div className="flex items-center justify-between gap-2">
-              {!simple && (
-                <ReplyTools
-                  project={props.repository}
-                  thread={thread}
-                  choices={choices}
-                  change={change}
-                  prompt={draft}
-                  edit={setDraft}
-                  busy={pending}
+        );
+      })}
+      <div className={styles["post-line"]}>
+        <button
+          className={styles["post-avatar"]}
+          aria-label={gt`Filter by ${{ name }}`}
+          onClick={() => filter(name)}
+        >
+          <Avatar agent={agent ?? assistant} size={props.conversation ? 30 : 36} />
+        </button>
+        <div className={styles["post-body"]}>
+          <header>
+            <button className={styles["post-byline"]} onClick={() => filter(name)}>
+              <strong>{name}</strong>
+              {agent && (
+                <BadgeCheck
+                  size={15}
+                  fill="var(--info)"
+                  stroke="var(--background)"
+                  strokeWidth={2.5}
                 />
               )}
-              <Button
-                type="submit"
-                size="icon-sm"
-                variant="ghost"
-                className="ms-auto"
-                aria-description={working ? gt`Queue follow-up` : undefined}
-                aria-label={gt`Send reply`}
-                disabled={pending || !draft.trim()}
-              >
-                <Send size={16} />
-              </Button>
-            </div>
-          </form>
-        )}
-        {error && (
-          <p className={styles["relay-error"]} role="alert">
-            {error}
-          </p>
-        )}
-        {notice && (
-          <small className={styles["relay-notice"]} role="status">
-            {notice}
-          </small>
-        )}
-        <div className={styles["relay-meta"]}>
-          <GitBranch size={14} />
-          <span>{project}</span>
-          {thread.branch && <span>· {thread.branch}</span>}
-          {pr && /^https?:\/\//i.test(pr.url) && (
-            <a href={pr.url} target="_blank" rel="noreferrer">
-              <PullRequestGlyph.pullRequest size={13} /> {gt`PR #${{ number: pr.number }}`}
-            </a>
-          )}
-          {exchange && (
-            <button
-              className={styles["relay-text-button"]}
-              onClick={() => stopDiscussion(exchange.messageId)}
-            >
-              <T>Stop handoffs</T>
+              <span>@{agent?.handle ?? "agent"}</span>
             </button>
+            <span>·</span>
+            <PostTime timestamp={activityTime(thread)} />
+            {state !== "completed" && (
+              <span className={styles["post-state"]} data-status={state}>
+                {labels[state]}
+              </span>
+            )}
+            <Menu>
+              <MenuTrigger
+                render={
+                  <Button
+                    size="icon-sm"
+                    variant="ghost"
+                    className="ms-auto size-6"
+                    aria-label={gt`More actions`}
+                  />
+                }
+              >
+                <Ellipsis size={17} />
+              </MenuTrigger>
+              <MenuPopup align="end">
+                <div className="max-w-64 px-2 py-1 text-xs leading-relaxed text-muted-foreground">
+                  <div className="flex items-center gap-1.5">
+                    <GitBranch size={13} className="shrink-0" />
+                    <span className="truncate">
+                      {project}
+                      {thread.branch && " · " + thread.branch}
+                    </span>
+                  </div>
+                  <div className="truncate">
+                    {thread.runtime?.providerName ?? thread.providerInstanceId}
+                    {thread.modelSelection.model !== "default" &&
+                      " · " + thread.modelSelection.model}
+                  </div>
+                </div>
+                <MenuSeparator />
+                {!props.side && (
+                  <MenuItem onClick={props.openPanel}>
+                    <PanelRightOpen />
+                    <T>Side thread</T>
+                  </MenuItem>
+                )}
+                <MenuItem render={<Link {...link} />}>
+                  <ExternalLink />
+                  <T>Open thread</T>
+                </MenuItem>
+                <MenuItem onClick={() => filter(name)}>
+                  <UserRound />
+                  {gt`Filter by ${{ name }}`}
+                </MenuItem>
+              </MenuPopup>
+            </Menu>
+          </header>
+          <div className={styles["post-content"]}>
+            {replyContext && (
+              <button className={styles["post-context"]} onClick={props.openPanel}>
+                <strong>
+                  <T>You</T>
+                </strong>
+                <span className="truncate">{replyContext}</span>
+              </button>
+            )}
+            {props.side ? (
+              <PostText text={content} />
+            ) : (
+              <button
+                className={styles["post-main"]}
+                aria-label={openSide}
+                onClick={() => {
+                  if (window.getSelection()?.isCollapsed !== false) props.openPanel();
+                }}
+              >
+                <PostText text={collapsed ? content.slice(0, 420) : content} />
+                {collapsed && (
+                  <span className={styles["post-mention"]}>
+                    <T>… Show more</T>
+                  </span>
+                )}
+              </button>
+            )}
+            {post?.followUp && (
+              <div className={styles["post-context"]}>
+                <strong>
+                  <T>You</T>
+                </strong>
+                <PostText text={post.followUp} />
+              </div>
+            )}
+            {(state === "failed" || state === "limited") && (
+              <p className={styles["relay-error"]} role="alert">
+                {thread.runtime?.lastError ??
+                  thread.source.lastError ??
+                  gt`This run failed. Open the thread to review the error.`}{" "}
+                <Link className={styles["relay-text-button"]} to="/settings/providers">
+                  <T>Provider settings</T>
+                </Link>
+              </p>
+            )}
+          </div>
+          {post?.image && image._tag === "Failure" && (
+            <Link
+              className={styles["relay-text-button"] + " " + styles["relay-attachment-error"]}
+              {...link}
+            >
+              {image.reason === "missing-file-access"
+                ? gt`File access required`
+                : gt`Preview unavailable`}{" "}
+              <T>· Open thread</T>
+            </Link>
           )}
-          <span className={styles["post-model"]}>
-            {thread.runtime?.providerName ?? thread.providerInstanceId}
-            {thread.modelSelection.model !== "default" && " · " + thread.modelSelection.model}
-          </span>
+          {image._tag === "Success" && (
+            <>
+              <button
+                className={styles["post-media"]}
+                aria-label={gt`Enlarge screenshot`}
+                onClick={() => preview.current?.showModal()}
+              >
+                <img alt={title} src={image.url} />
+              </button>
+              <dialog
+                ref={preview}
+                className={styles["relay-preview"]}
+                onClick={() => preview.current?.close()}
+              >
+                <button aria-label={gt`Close preview`}>
+                  <X />
+                </button>
+                <img src={image.url} alt={title} />
+              </dialog>
+            </>
+          )}
+          {simple && !review && question.options.length > 0 && (
+            <div className={styles["relay-choices"]}>
+              {question.options.map((opt) => (
+                <button
+                  disabled={!online || pending}
+                  type="button"
+                  aria-description={opt.description}
+                  key={opt.value ?? opt.label}
+                  onClick={() => void send(opt.value ?? opt.label)}
+                >
+                  {opt.label}
+                </button>
+              ))}
+            </div>
+          )}
+          {review ? (
+            <Link className={styles["relay-review"]} {...link}>
+              {thread.hasPendingApprovals ? gt`Review approval` : gt`Open request`}{" "}
+              <ChevronRight size={16} />
+            </Link>
+          ) : null}
+          {error && (
+            <p className={styles["relay-error"]} role="alert">
+              {error}
+            </p>
+          )}
+          {notice && (
+            <small className={styles["relay-notice"]} role="status">
+              {notice}
+            </small>
+          )}
+          {(pr || exchange) && (
+            <div className={styles["relay-meta"]}>
+              {pr && /^https?:\/\//i.test(pr.url) && (
+                <a href={pr.url} target="_blank" rel="noreferrer">
+                  <PullRequestGlyph.pullRequest size={13} /> {gt`PR #${{ number: pr.number }}`}
+                </a>
+              )}
+              {exchange && (
+                <button
+                  className={styles["relay-text-button"]}
+                  onClick={() => stopDiscussion(exchange.messageId)}
+                >
+                  <T>Stop handoffs</T>
+                </button>
+              )}
+            </div>
+          )}
+          <footer>
+            {(!props.conversation || !showInput) && (
+              <SharedTooltipTrigger
+                label={canReply ? replyLabel : gt`Open the thread for details`}
+                render={
+                  <button
+                    aria-label={replyLabel}
+                    disabled={!canReply}
+                    aria-expanded={showInput}
+                    onClick={() => {
+                      setWriting(!writing);
+                      setNotice("");
+                      requestAnimationFrame(() => input.current?.focus());
+                    }}
+                  >
+                    <MessageCircle size={16} />
+                    {!!post?.replies && <span>{post.replies}</span>}
+                  </button>
+                }
+              />
+            )}
+            <SharedTooltipTrigger
+              label={gt`Changes`}
+              render={
+                <button aria-label={gt`Changes`} onClick={props.reviewChanges}>
+                  <FileDiff size={16} />
+                </button>
+              }
+            />
+            <SharedTooltipTrigger
+              label={gt`Open conversation, activity, and code changes`}
+              render={
+                <Link {...link} aria-label={openWorkspace}>
+                  <ExternalLink size={16} />
+                </Link>
+              }
+            />
+            <SharedTooltipTrigger
+              label={bookmarkLabel}
+              render={
+                <button
+                  aria-pressed={bookmarked}
+                  aria-label={bookmarkLabel}
+                  onClick={toggleBookmark}
+                >
+                  <Bookmark size={16} fill={bookmarked ? "currentColor" : "none"} />
+                </button>
+              }
+            />
+          </footer>
         </div>
-        <footer>
-          <button
-            aria-description={canReply ? undefined : gt`Open the thread for details`}
-            aria-label={gt`Reply to ${{ name }}`}
-            disabled={!canReply}
-            onClick={() => {
-              setWriting(!writing);
-              if (!writing) setExpanded(true);
-              setNotice("");
-              requestAnimationFrame(() => input.current?.focus());
-            }}
-          >
-            <MessageCircle size={17} />
-            {post?.replies || gt`Reply`}
-          </button>
-          <Link {...link} aria-description={gt`Open conversation, activity, and code changes`}>
-            <ExternalLink size={16} />
-            <T>Open thread</T>
-          </Link>
-          <button
-            aria-pressed={bookmarked}
-            aria-label={bookmarked ? gt`Remove bookmark` : gt`Bookmark`}
-            onClick={toggleBookmark}
-          >
-            <Bookmark size={17} fill={bookmarked ? "currentColor" : "none"} />
-          </button>
-        </footer>
       </div>
+      {showInput && (
+        <form
+          className={styles["post-reply"]}
+          onSubmit={(e) => {
+            e.preventDefault();
+            void send(draft);
+          }}
+        >
+          <MentionInput
+            mentions={allowMentions}
+            rows={1}
+            ref={input}
+            value={draft}
+            placeholder={gt`Reply to ${{ name }}…`}
+            aria-label={gt`Reply to ${{ name }}`}
+            disabled={pending}
+            onValue={setDraft}
+            onKeyDown={(e) => {
+              if (e.key === "Escape" && !props.conversation) setWriting(false);
+              if (e.key === "Enter" && !e.shiftKey && !e.nativeEvent.isComposing) {
+                e.preventDefault();
+                void send(draft);
+              }
+            }}
+          />
+          <div className="flex items-center justify-between gap-2">
+            {!simple && (
+              <ReplyTools
+                project={props.repository}
+                thread={thread}
+                choices={choices}
+                change={change}
+                prompt={draft}
+                edit={setDraft}
+                busy={pending}
+              />
+            )}
+            <Button
+              type="submit"
+              size="icon-sm"
+              variant="ghost"
+              className="ms-auto"
+              aria-description={working ? gt`Queue follow-up` : undefined}
+              aria-label={gt`Send reply`}
+              disabled={pending || !draft.trim()}
+            >
+              <Send size={16} />
+            </Button>
+          </div>
+        </form>
+      )}
     </article>
   );
 }

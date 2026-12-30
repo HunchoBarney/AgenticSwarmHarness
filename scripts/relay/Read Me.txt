@@ -10,6 +10,8 @@ Relay is an independent fork of T3 Code. It runs a local server inside a macOS a
 
 Select the model to choose effort, speed and other available options. Connected apps shows GitHub, model providers and tool settings. If prompted to use GitHub CLI, complete sign-in in Terminal and your browser. Reply continues an existing task. Workspace opens the coding tools. Usage shows Cost, Tokens and Limits.
 
+On Home, choose a project in the header. Overview shows recent agent work and changes. Click the text of a post to open its side thread, then use Files or Changes to inspect its checkout. Ask about this file adds the path to your reply. Select Overview to return to the repository.
+
 4. Closing the window leaves Relay running in the Dock. Use Command-Q after work finishes to stop it. Relay checks GitHub for verified updates on launch. Keep your downloaded folder if you want the Previous build.command shortcut.
 
 Server history and usage preferences stay under ~/Library/Application Support/Relay. Window preferences are separate from your browser. Rolling back does not undo Git changes or database migrations.

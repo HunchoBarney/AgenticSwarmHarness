@@ -1,11 +1,12 @@
 import { describe, expect, it } from "vite-plus/test";
-import { MessageId, RunId } from "@t3tools/contracts/baseSchemas";
+import { MessageId, RunId, ThreadId } from "@t3tools/contracts/baseSchemas";
 import type { OrchestrationV2ConversationMessage } from "@t3tools/contracts/orchestrationV2";
 import {
   assignedAgent,
   completedUpdate,
   discussionTurn,
   feedStatus,
+  feedConversations,
   relayAgents,
   relayPost,
   taskTitle,
@@ -16,6 +17,7 @@ import {
   taskPrompt,
   readTask,
   relayPeers,
+  readmeSummary,
 } from "./relayFeed.ts";
 import { v2ThreadId, v2Now, v2ThreadShell } from "./state/orchestrationV2TestFixtures.ts";
 
@@ -41,6 +43,22 @@ describe("Relay tasks", () => {
       expect(assignedAgent(taskTitle(agent, "Test checkout"))).toBe(agent);
     expect(assignedAgent("Pixel alignment bug")).toBeUndefined();
   });
+  it("joins only the same Relay discussion and orders its replies oldest first", () => {
+    const group = { id: "relay-a", name: "Check imports" };
+    const latest = { ...v2ThreadShell, group };
+    const separate = { ...latest, group: { ...group, id: "relay-b" } };
+    const workspace = { ...latest, group: { ...group, id: "manual" } };
+    const first = { ...latest };
+    const rows = feedConversations([latest, separate, workspace, first, workspace]);
+    expect(rows).toEqual([[first, latest], [separate], [workspace], [workspace]]);
+    expect(rows[0]?.[0]).toBe(first);
+    // T3 omits group metadata entirely when the optional workspace setting is disabled.
+    const a = { id: ThreadId.make("first") };
+    const b = { id: ThreadId.make("second") };
+    expect(feedConversations([b, a], { first: group.id, second: group.id })).toEqual([[a, b]]);
+    expect(feedConversations([b, a], {})).toEqual([[b], [a]]);
+  });
+
   it("keeps the previous agent update during a queued reply", () => {
     const post = relayPost({
       messages: [
@@ -198,6 +216,16 @@ describe("Relay discussion transport", () => {
       createdAt: "2026-06-20T12:00:00Z",
       groupId: "relay-group",
     };
+    const first = discussionTurn({
+      ...input,
+      resume: false,
+      checkout: { ...checkout, branch: "release", worktreePath: null },
+      newWorktreeRoot: "/repo",
+    });
+    expect(first.bootstrap?.prepareWorktree).toMatchObject({
+      baseBranch: "release",
+      projectCwd: "/repo",
+    });
     const peer = discussionTurn({
       ...input,
       resume: false,
@@ -215,4 +243,12 @@ describe("Relay discussion transport", () => {
     expect(peer.modelSelection).toEqual(modelSelection);
     expect(discussionTurn({ ...input, resume: true }).bootstrap).toBeUndefined();
   });
+});
+
+it("extracts a concise repository description without front matter, badges or code", () => {
+  const text =
+    "---\nname: local\n---\n# Demo\n\n[![CI](ci.svg)](actions)\n\nFind **local** recipes\nand [plan meals](doc).\n\n## Install";
+  expect(readmeSummary(text)).toBe("Find local recipes and plan meals.");
+  expect(readmeSummary("# Sample\n\n## Getting started\n\n~~~\nnpm i\n~~~")).toBe("");
+  expect(readmeSummary("x".repeat(305)).length).toBeLessThanOrEqual(180);
 });
