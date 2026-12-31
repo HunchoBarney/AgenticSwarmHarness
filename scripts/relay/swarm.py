@@ -984,6 +984,15 @@ class Home:
 
 
 class HomeClient(Client):
+    def call(self, name, params=None, http_timeout=60):
+        # Bound each local Home/brief page, including connection setup. The
+        # upstream one-minute socket timeout can outlive the agent command
+        # and prevent recording why the team did not start. Waits keep their
+        # own deadlines.
+        if name == "read" and params and params.get("thread"):
+            http_timeout = min(http_timeout, 5)
+        return super().call(name, params, http_timeout=http_timeout)
+
     def read(self, *args, **kwargs):
         if kwargs.get("peek"):
             return super().read(*args, **kwargs)

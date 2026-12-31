@@ -382,13 +382,15 @@ def check_handoffs():
     assert not [e for e in board("audit")["entries"] if e["action"] == "failed"]
     assert launch("denied") == first
 
-    # A disconnected test socket exercises the actual CLI's transport evidence.
+    # Binding an unused port gives a refusal on some systems and a silent
+    # connect timeout on others. Simulate a stalled Home read on both.
     solo = launch("offline", 1)
     admit("offline")
     config = folder / "maya/config.json"
     original = config.read_text()
     with socket.socket() as unavailable:
         unavailable.bind(("127.0.0.1", 0))
+        unavailable.listen(1)
         config.write_text(json.dumps({"server": "http://127.0.0.1:" + str(unavailable.getsockname()[1])}))
         try:
             cli("Maya", "home", solo["root"], reject=True)
