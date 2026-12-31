@@ -14,6 +14,7 @@ import time
 ROOT = Path(__file__).resolve().parent
 sys.path.insert(0, str(ROOT))
 
+import operations as ops
 from swarmchat import api, config, server
 from swarmchat.client import Client
 from swarmchat.store import read_json
@@ -63,21 +64,24 @@ class Home:
         self.links = {k: json.loads(v) for k, v in self.db.execute("SELECT * FROM tasks ORDER BY rowid")}
         if "at" not in {row[1] for row in self.db.execute("PRAGMA table_info(directs)")}:
             self.db.execute("ALTER TABLE directs ADD COLUMN at TEXT")
-        # A queued launch belongs to the requesting window. Never replay a paid
-        # turn after restart when its checkout and attachments are no longer held.
+        ops.init(self.db)
+        # Only legacy queues lack a frozen dispatch envelope.
+        durable = {mid for ids, in self.db.execute("SELECT ids FROM launches") for mid in json.loads(ids)}
         for task in self.links.values():
-            if any(w.get("state") == "queued" for w in task["workers"]):
-                for w in task["workers"]:
-                    if w.get("state") == "queued":
-                        w["state"] = "stopped"
-                        self.stop_seat(w, task)
-                self.save(task)
+            for worker in task["workers"]:
+                if worker.get("state") == "queued" and worker["messageId"] not in durable:
+                    worker["state"] = "stopped"
+                    self.stop_seat(worker, task)
+                    self.save(task)
         self.roster = None
         self.wake_slots = {}
+        self.next_batch=0
+        self.next_room=0
         self.rows = {}
         self.roots = {}
         self.version = 0
         self.exit = threading.Event()
+        self.collect()
         if "--events" in sys.argv:
             threading.Thread(target=self.events, daemon=True).start()
 
@@ -163,6 +167,9 @@ class Home:
                 parent = m.get("reply_to")
                 root = self.roots.get(parent, parent) or m["id"]
                 self.roots[m["id"]] = root
+                if m["id"] not in self.rows and self.version and m["from"]!=HUMAN:
+                    ops.record(self.db,self.store.display(m["from"]),"home",root,detail=m["id"],
+                               evidence={"text":ops.digest(m["text"])})
                 self.rows[m["id"]] = {
                     "id": m["id"], "root": root, "parent": parent,
                     "author": self.store.display(m["from"]), "text": m["text"],
@@ -225,9 +232,10 @@ class Home:
         counts = dict(self.db.execute("SELECT post,COUNT(*) FROM directs GROUP BY post"))
         return {"messages": [dict(m, seen=sorted(set(m["seen"] + seen.get(m["id"], [])))) for m in rows],
                 "tasks": [dict(t, directCount=counts.get(t["id"], 0) if not t["key"].startswith("peer-") else 0,
-                          workers=[{k: v for k, v in w.items() if k != "sent"}
+                          workers=[{k: v for k, v in w.items() if k not in ("sent","choice","machine","resume")}
                           for w in t["workers"]]) for t in self.links.values() if t["workers"]],
                 "revision": revision, "more": more,
+                **({"drafts":ops.proposals(self)} if req.get("drafts") else {}),
                 **({"activity": self.activity()} if req.get("activity") else {}),
                 "mentions": [m["id"] for m in self.rows.values() if HUMAN in m["mentions"]]}
 
@@ -437,6 +445,7 @@ class Home:
                 if not captain or captain.get("state") not in TERMINAL:
                     continue
                 worker["state"] = "failed"
+                task["missingPlan"] = True
             elif capacity > 0:
                 worker["state"] = "starting"
                 capacity -= 1
@@ -444,6 +453,7 @@ class Home:
                 continue
             if worker["state"] in TERMINAL:
                 self.stop_seat(worker, task)
+            ops.record(self.db,worker["name"],worker["state"],task["root"],worker["threadId"],worker.get("model",""))
             result[mid] = worker["state"]
         if result:
             self.save(task)
@@ -476,6 +486,7 @@ class Home:
                 self.db.execute("INSERT INTO seats VALUES (?,?,?,?)",
                                 (w["threadId"], task["root"], post, w["name"].lower()))
                 self.db.execute("INSERT INTO cursors(thread,pos) VALUES (?,?)", (w["threadId"], self.chat.seq))
+            ops.prepare(self.db,req,updated)
             self.save(updated)
             self.db.execute("COMMIT")
         except Exception:
@@ -499,7 +510,10 @@ class Home:
             from integration import review
             if not any(t["root"] == req["root"] for t in self.links.values()):
                 raise ValueError("Unknown topic")
-            return review(self.db, req)
+            result = review(self.db,req)
+            ops.record(self.db,"Karan",op,req["root"],detail=result.get("error") or result.get("commit") or "",
+                       evidence={"heads":result.get("heads"),"branch":result.get("branch")})
+            return result
         if op == "read":
             return self.snapshot(req)
         if op == "recall":
@@ -550,12 +564,15 @@ class Home:
                 self.db.execute("UPDATE cursors SET stopped=1 WHERE thread=?", (thread,))
                 self.db.execute("DELETE FROM inbox WHERE thread=?", (thread,))
                 if worker.get("state") not in TERMINAL:
+                    ops.record(self.db,"Karan","stop",task["root"],thread,worker["name"])
                     worker["state"] = "stopped" if worker.get("state") == "queued" else "stopping"
                     self.save(task)
             return True
         if op == "post":
             root = req.get("root")
             task = self.links.get(req["key"])
+            if task and req.get("launch"):
+                return {"root":task["root"],"id":task["id"],"folder":self.folder.name}
             if not task:
                 workers = req["workers"]
                 if len(workers) > 256 or any(w["name"] not in req["agents"] for w in workers):
@@ -578,6 +595,12 @@ class Home:
                     if lead:
                         task["lead"] = lead
                         self.db.execute("INSERT INTO teams(post,lead) VALUES (?,?)", (post["id"], lead.lower()))
+                    task["title"]=req["text"].strip()[:220]
+                    if req.get("goal"):
+                        task["goal"]=req["goal"]
+                    ops.prepare(self.db,req,task)
+                    ops.record(self.db,"Karan","task" if workers else "comment",task["root"],detail=task["id"],
+                               evidence={"text":ops.digest(req["text"])})
                     self.save(task)
                     for w in workers:
                         # Keep separate assignments for the same pair working in different Home topics.
@@ -592,6 +615,23 @@ class Home:
                     self.links.pop(task["key"], None)
                     raise
             return {"root": task["root"], "id": task["id"], "folder": self.folder.name}
+        if op == "trace":
+            task = self.links[req["key"]]
+            worker = next(w for w in task["workers"] if w["messageId"] == req["messageId"])
+            self.db.execute("BEGIN IMMEDIATE")
+            try:
+                for item in req["events"]:
+                    evidence=item["evidence"]
+                    if not self.db.execute("INSERT OR IGNORE INTO traced VALUES (?,?,?)",
+                            (worker["threadId"],evidence["run"],evidence["item"])).rowcount:
+                        continue
+                    ops.record(self.db,worker["name"],item["action"],task["root"],worker["threadId"],
+                               item.get("detail",""),item.get("evidence"))
+                self.db.commit()
+            except Exception:
+                self.db.rollback()
+                raise
+            return True
         if op not in ("update", "state"):
             raise ValueError("Unknown request")
         task = self.links[req["key"]]
@@ -608,6 +648,10 @@ class Home:
                     worker["ownerMessageId"] = req["ownerMessageId"]
                     self.db.execute("DELETE FROM inbox WHERE thread=?", (worker["threadId"],))
                 worker["state"] = req["state"]
+                if req.get("model"):
+                    worker["model"]=req["model"]
+                ops.record(self.db, worker["name"],req["state"],task["root"],worker["threadId"],
+                           worker.get("model",""),dict(message=req["messageId"],receipt=req.get("receipt")))
                 # A steered task shares its original provider run. Completion
                 # of that run is the only terminal event T3 will send.
                 if req["state"] == "steered":
@@ -655,6 +699,8 @@ def room_command(args):
     db = sqlite3.connect(directory.parent / "board.sqlite")
     action, post, *rest = args
     try:
+        if action in ("share","propose","run"):
+            return ops.submit(db,member,post,action,rest)
         if action != "home":
             deadline = time.monotonic() + 120
             while True:
@@ -690,6 +736,7 @@ def room_command(args):
                 with db:
                     db.execute("INSERT INTO directs(msg,post,sender,recipient,at) VALUES (?,?,?,?,?)",
                                (msg, post, member, recipient, result["message"]["at"]))
+                    ops.record(db,member,"dm",seats[member],detail=recipient,evidence={"id":msg})
                 print("Sent", msg, "to", recipient)
                 return 0
             # Always include the original request and plan on a retry. A prior
@@ -756,6 +803,9 @@ def map_page():
 def dispatch(rooms, req):
     if req["op"] == "map":
         return map_page()
+    if req["op"] == "probe":
+        from runner import probe
+        return probe(req["provider"],req["sandbox"])
     # The original room retains its exact disk path. Named swarms have independent
     # stores, CLI identities and delivery journals, even when a display name changes.
     project = req["repo"]
@@ -774,6 +824,38 @@ def dispatch(rooms, req):
             rooms[key] = Home(key)
         selected[sid] = (rooms[key], space)
     op = req["op"]
+
+    if op in ("post","inbox","read"):
+        ops.route(selected)
+    if op=="insights":
+        return ops.insights(selected)
+    if op=="audit":
+        room=selected[req.get("space","")][0]
+        return ops.audit(room.db, req.get("after",-1), min(500,req.get("limit",120)))
+    if op=="decision":
+        room=selected[req.get("space","")][0]
+        ops.record(room.db,"Karan",req["choice"],req.get("root",""),detail=req["title"],evidence=req.get("evidence"))
+        return True
+    if op=="queued":
+        first = selected[""][0]
+        keys=list(selected)
+        blocked=False
+        for _ in keys:
+            sid=keys[first.next_room%len(keys)]
+            first.next_room+=1
+            room,space=selected[sid]
+            if not space["agents"]:
+                continue
+            if not room.db.execute("SELECT 1 FROM launches LIMIT 1").fetchone():
+                continue
+            slots=room.capacity(dict(parallel=space.get("parallel",64)),room.latest())
+            item=ops.queued(room,set(req.get("exclude",[])),slots,space["agents"])
+            if item=="waiting":
+                blocked=True
+                continue
+            if item:
+                return dict(item,space=sid)
+        return "waiting" if blocked else None
 
     def send(sid):
         room, space = selected[sid]
@@ -796,9 +878,11 @@ def dispatch(rooms, req):
         result = {"messages": [], "tasks": [], "mentions": [], "more": False, "revision": revision}
         if req.get("activity"):
             result["activity"] = []
+        if req.get("drafts"):
+            result["drafts"]=[]
         for sid in selected:
             page = send(sid)
-            for field in ("messages", "tasks", "activity"):
+            for field in ("messages", "tasks", "activity", "drafts"):
                 if field in result:
                     result[field].extend(dict(item, space=sid) for item in page.get(field, []))
             result["mentions"].extend(page["mentions"])
@@ -835,10 +919,13 @@ def dispatch(rooms, req):
 
 def main():
     os.umask(0o077)
-    if sys.argv[1:2] == ["cli"] and len(sys.argv) >= 3 and sys.argv[2] in ("home", "plan", "brief", "dm"):
-        if len(sys.argv) != {"home": 4, "plan": 5, "brief": 4, "dm": 6}[sys.argv[2]]:
+    if sys.argv[1:2] == ["cli"] and len(sys.argv) >= 3 and sys.argv[2] in ("home", "plan", "brief", "dm","propose","share","run"):
+        if len(sys.argv) != {"home": 4, "plan": 5, "brief": 4, "dm": 6,"share":6,"propose":7,"run":5}[sys.argv[2]]:
             sys.exit("Usage: home ROOT | plan POST TEXT | brief POST | dm POST NAME TEXT")
-        return room_command(sys.argv[2:])
+        try:
+            return room_command(sys.argv[2:])
+        except ValueError as exc:
+            sys.exit(str(exc))
     if sys.argv[1:] and sys.argv[1] == "cli":
         from swarmchat import cli
         cli.Client = HomeClient

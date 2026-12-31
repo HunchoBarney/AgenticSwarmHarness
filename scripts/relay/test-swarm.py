@@ -233,6 +233,55 @@ def check_rooms():
     print("PASS project and swarm isolation, aggregate, reply, stop, saved repositories and history")
 
 
+def check_operations():
+    import sqlite3
+    side = "e"*32
+    spaces = [{"id":"","agents":["Maya","Rowan"]},{"id":side,"name":"Review Team","agents":["Iris"]}]
+    def board(op,**kwargs):
+        return call(op,repo="ops",spaces=spaces,**kwargs)
+    payload = {"workspace":"/tmp/project", "mixed":["test-a","test-b"],"attachments":[{"data":"fixture"}]}
+    if round_number == 1:
+        original = board("post",key="issue",text="Two providers",workers=[
+            dict(workers[0],state="running",model="one"),
+            dict(workers[1],state="queued",model="two",choice={"model":"two"})],launch=payload)
+        active = board("post",key="target",text="Please review",space=side,workers=[
+            dict(name="Iris",threadId="test",messageId="other",state="running")])
+        directory=Path(home)/"Library/Application Support/Relay/SwarmChat"/original["folder"]
+        def cli(*args):
+            subprocess.check_call([str(directory/"maya/swarmchat"),args[0],original["id"],*args[1:]],
+                                  env=env,stdout=subprocess.DEVNULL,timeout=10)
+        cli("share","review_team","Check the release")
+        cli("propose","skill","Audit releases","Check the build number.")
+        cli("propose","issue","Clean up","Fix tests.")
+        assert any("Check the release" in d.get("text","") for d in board("inbox") if d["threadId"]=="test"),board("inbox")
+        assert board("read",drafts=True)["drafts"][0]["actor"]=="Maya"
+        board("state",key="issue",messageId="message-Maya",state="completed")
+        args=dict(key="issue",messageId="message-Maya",events=[{"action":"file_change","detail":"README.md",
+            "evidence":{"run":"run1","item":"item1"}}])
+        board("trace",**args)
+        board("trace",**args)
+        board("post",key="cancel",text="cancel me",launch=payload,workers=[dict(workers[0],threadId="cancel",messageId="cancel",state="queued")])
+        board("stop",threadId="cancel")
+    data=board("read",drafts=True)
+    assert sum(m["space"]==side and "Check the release" in m["text"] for m in data["messages"])==1
+    assert len(data["drafts"])==2
+    item=board("queued")
+    assert item["launch"]==payload and item["workers"][0]["choice"]["model"]=="two"
+    assert not board("queued",exclude=["message-Rowan"])
+    assert all("choice" not in w for t in data["tasks"] for w in t["workers"])
+    if round_number == 2:
+        assert board("admit",key="issue",pending=["message-Rowan"],cancelled=[],parallel=2)=={"message-Rowan":"starting"}
+        assert not board("queued")
+        assert board("audit")["valid"] and board("audit",space=side)["valid"]
+        assert len([i for i in board("insights") if i["action"]=="file_change" and i["actor"]=="Maya"])==1
+        assert not call("read",repo="unrelated",spaces=spaces,drafts=True)["drafts"]
+        directory=Path(home)/"Library/Application Support/Relay/SwarmChat"/item["folder"]
+        with sqlite3.connect(directory/"board.sqlite") as db:
+            db.execute("UPDATE ledger SET data=replace(data,'README.md','altered') WHERE data LIKE '%README.md%'")
+        assert not board("audit",after=0,limit=1)["valid"]
+        print("PASS share delivery, draft isolation, queue restore, cancellation and ledger verification")
+
+
 with tempfile.TemporaryDirectory() as home:
     env = dict(os.environ, HOME=home)
     for round_number in (1, 2):
@@ -332,6 +381,7 @@ with tempfile.TemporaryDirectory() as home:
                 assert call("read", revision=first["revision"]) is None
             check_scale()
             check_rooms()
+            check_operations()
         finally:
             proc.stdin.close()
             assert proc.wait(timeout=15) == 0

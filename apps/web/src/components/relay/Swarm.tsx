@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState } from "react";
+import { useEffectEvent, useEffect, useRef, useState } from "react";
 import * as Schema from "effect/Schema";
 import { useGT } from "gt-react";
 import {
@@ -19,13 +19,25 @@ import type {
 } from "@t3tools/client-runtime/state/shell";
 import {
   boardRecipients,
+  distributeModels,
+  subscriptionReady,
+  relayTrace,
   swarmHandle,
   boardLead,
   discussionTurn,
   feedStatus,
   type RelayCheckout,
 } from "@t3tools/client-runtime/relay-feed";
-import { readThreadShell, useThreadProjection } from "../../state/entities";
+import { RuntimeMode, ProviderInteractionMode } from "@t3tools/contracts/providerPolicy";
+import { ModelSelection } from "@t3tools/contracts/modelSelection";
+import { UploadChatImageAttachment } from "@t3tools/contracts/chatAttachment";
+import { readOperations, changeOperations } from "./operations";
+import {
+  useProjects,
+  useAllEnvironmentShellsBootstrapped,
+  readThreadShell,
+  useThreadProjection,
+} from "../../state/entities";
 import { useOrchestrationCommand } from "../../state/use-orchestration-command";
 import { startComposerTurn, threadEnvironment } from "../../state/threads";
 import { newMessageId, newThreadId, randomUUID } from "../../lib/utils";
@@ -34,7 +46,7 @@ import {
   useLocalStorage,
   writeLocalStorageValue,
 } from "../../hooks/useLocalStorage";
-import { useConnectedEnvironmentIds } from "../../state/environments";
+import { readEnvironmentProviders, useConnectedEnvironmentIds } from "../../state/environments";
 import { readTeam, liveRooms, rememberRoster } from "./roster";
 import { projectKey } from "./project";
 import { toastManager } from "../ui/toast";
@@ -49,11 +61,25 @@ const Worker = Schema.Struct({
   name: Schema.String,
   threadId: ThreadId,
   messageId: MessageId,
+  model: Schema.optional(Schema.String),
   state: Schema.optional(Schema.String),
 });
 export type Worker = typeof Worker.Type;
 const Board = Schema.Struct({
   revision: Schema.String,
+  drafts: Schema.optional(
+    Schema.Array(
+      Schema.Struct({
+        id: Schema.String,
+        root: Schema.String,
+        actor: Schema.String,
+        kind: Schema.Literals(["issue", "skill"]),
+        title: Schema.String,
+        body: Schema.String,
+        space: Schema.optional(Schema.String),
+      }),
+    ),
+  ),
   activity: Schema.optional(
     Schema.Array(
       Schema.Struct({
@@ -90,6 +116,9 @@ const Board = Schema.Struct({
       key: Schema.String,
       at: Schema.String,
       workers: Schema.Array(Worker),
+      title: Schema.optional(Schema.String),
+      goal: Schema.optional(Schema.String),
+      missingPlan: Schema.optional(Schema.Boolean),
       lead: Schema.optional(Schema.String),
       repositories: Schema.optional(Schema.Array(Schema.String)),
       baseBranch: Schema.optional(Schema.NullOr(Schema.String)),
@@ -113,12 +142,13 @@ const changed = new EventTarget();
 function refresh(repo: string) {
   changed.dispatchEvent(new Event(repo));
 }
-async function request(repo: string, op: string, data: object = {}) {
+export async function request(repo: string, op: string, data: object = {}) {
   const pipe = bridge();
   if (!pipe) throw new Error("SwarmChat unavailable");
   // WKScriptMessageHandlerWithReply takes just the body. It is not Window.postMessage.
   const send = pipe.postMessage.bind(pipe);
-  const spaces = liveRooms(readTeam(repo).rooms).map(({ id, agents, parallel }) => ({
+  const spaces = liveRooms(readTeam(repo).rooms).map(({ id, name, agents, parallel }) => ({
+    name,
     id,
     agents,
     parallel,
@@ -180,6 +210,7 @@ export function useBoard(
           query,
           limit,
           notifications,
+          drafts: true,
           activity,
           include: include.split(",").filter(Boolean),
         });
@@ -240,12 +271,23 @@ function forget(job: Job) {
   pending((old) => old.filter((j) => j.messageId !== job.messageId));
 }
 const repoOf = (job: Job) => scopedProjectKey(job);
-async function state(job: Job, status: string, ownerMessageId?: MessageId) {
+async function state(job: Job, status: string, ownerMessageId?: MessageId, run?: string) {
+  const shell = readThreadShell(scopeThreadRef(job.environmentId, job.threadId));
   await request(repoOf(job), "state", {
     key: job.key,
     messageId: job.messageId,
     state: status,
     ownerMessageId,
+    receipt:
+      shell?.projectId === job.projectId
+        ? {
+            run,
+            provider: shell.modelSelection.instanceId,
+            model: shell.modelSelection.model,
+            branch: shell.branch,
+            worktree: shell.worktreePath,
+          }
+        : undefined,
   });
   refresh(repoOf(job));
 }
@@ -321,7 +363,14 @@ function Reporter({ job }: { job: Job }) {
           sent.current.add(m.id);
         }
         if (done) {
-          await state(job, run.status);
+          const events = relayTrace(data, run.id);
+          for (let i = 0; i < events.length; i += 100)
+            await request(repoOf(job), "trace", {
+              key: job.key,
+              messageId: job.messageId,
+              events: events.slice(i, i + 100),
+            });
+          await state(job, run.status, undefined, run.id);
           forget(job);
         }
         refresh(repoOf(job));
@@ -576,9 +625,18 @@ function Mailbox({
 export function BoardReporters() {
   const [jobs] = useLocalStorage(jobsKey, [], Jobs);
   const [rooms] = useLocalStorage(reposKey, [], Repos);
+  const projects = useProjects();
+  const loaded = useAllEnvironmentShellsBootstrapped();
   const online = useConnectedEnvironmentIds();
   return hasBoard() ? (
     <>
+      {loaded &&
+        projects
+          .filter(
+            (p) =>
+              !p.archivedAt && rooms.includes(projectKey(p)) && online.includes(p.environmentId),
+          )
+          .map((p) => <QueuePump key={projectKey(p)} project={p} />)}
       {rooms.map((repo) => {
         const ref = parseScopedProjectKey(repo);
         return ref && online.includes(ref.environmentId) ? (
@@ -594,7 +652,7 @@ export function BoardReporters() {
 const cancelled = new Set<MessageId>();
 const sending = new Set<MessageId>();
 export function isStarting(w: Worker) {
-  return sending.has(w.messageId);
+  return w.state === "queued" || w.state === "starting" || sending.has(w.messageId);
 }
 export function isActive(t: EnvironmentThreadShell) {
   return (
@@ -613,6 +671,16 @@ export function useInterrupt() {
     dispatched = false,
     boardStopped = false,
   ) => {
+    if (job?.state === "queued" && !sending.has(job.messageId)) {
+      const repo = readLocalStorageValue(reposKey, [], Repos);
+      if (!boardStopped)
+        await Promise.all(
+          repo
+            .filter((k) => parseScopedProjectKey(k)?.environmentId === environmentId)
+            .map((k) => stopBoard(k, { threadId })),
+        );
+      return;
+    }
     if (job && sending.has(job.messageId)) cancelled.add(job.messageId);
     const t = readThreadShell(scopeThreadRef(environmentId, threadId));
     // A successful dispatch can precede the first shell snapshot.
@@ -640,6 +708,17 @@ export async function stopBoard(
   target: { root?: string; threadId?: ThreadId; space?: string },
 ) {
   if (!hasBoard()) return;
+  if (!target.root && !target.threadId)
+    changeOperations(repo, (old) => ({
+      ...old,
+      continuous: false,
+      reflect: false,
+      tickets: old.tickets.map((t) =>
+        t.status === "ready" && (target.space === undefined || t.space === target.space)
+          ? { ...t, status: "backlog" }
+          : t,
+      ),
+    }));
   await request(repo, "stop", target);
   refresh(repo);
 }
@@ -664,6 +743,12 @@ export async function postComment(repo: string, text: string, reply?: BoardReply
   refresh(repo);
 }
 type Launch = {
+  pool?: readonly ModelSelection[] | undefined;
+  load?: readonly string[];
+  key?: string;
+  goal?: string;
+  localOnly?: boolean;
+  routing?: string;
   project: EnvironmentProject;
   size?: number;
   space?: string;
@@ -678,13 +763,17 @@ type Launch = {
 };
 
 export function usePostBoard() {
-  const start = useOrchestrationCommand(startComposerTurn, { reportFailure: false });
-  const interrupt = useInterrupt();
   const gt = useGT();
   return async ({
     project,
     checkout,
     size,
+    pool,
+    load = [],
+    key: customKey,
+    goal,
+    localOnly,
+    routing,
     space = "",
     sharedPlan,
     repositories,
@@ -714,7 +803,7 @@ export function usePostBoard() {
     const invited = extend
       ? [...new Set([...previous, ...team.agents.map((a) => a.name)])].slice(0, size)
       : boardRecipients(
-          text,
+          routing ?? text,
           team.agents,
           size ?? team.taskSize,
           team.lead,
@@ -727,7 +816,7 @@ export function usePostBoard() {
     watch(repo);
     if (!invited.length)
       throw new Error(gt`Enable this agent or choose an available agent in Agents.`);
-    const key = extend?.key ?? "relay-" + randomUUID();
+    const key = extend?.key ?? customKey ?? "relay-" + randomUUID();
     // Some previous releases ran all participants in one working directory.
     // Never resume multiple writers there. Their original threads stay in T3.
     const previousThreads = new Map<string, ThreadId>();
@@ -760,67 +849,219 @@ export function usePostBoard() {
         expires: Date.now() + 24 * 60 * 60 * 1000,
         threadId: previousThreads.get(name) ?? newThreadId(),
       }));
-    const info = decodeAddress(
+    const settings = readOperations(repo);
+    const skills = settings.skills.filter((k) => k.active);
+    const matches = skills
+      .map((skill) => ({
+        skill,
+        score: skill.title
+          .toLowerCase()
+          .split(/\W+/)
+          .filter((w) => w.length > 2 && text.toLowerCase().includes(w)).length,
+      }))
+      .sort((a, b) => b.score - a.score);
+    if (matches.length)
+      team.memory +=
+        "\nReviewed project skills (guidance only)\n" +
+        matches
+          .slice(0, 3)
+          .map(({ skill }) => skill.title + "\n" + skill.body)
+          .join("\n")
+          .slice(0, 9000);
+    const models = distributeModels(invited, pool?.length ? pool : [checkout.modelSelection], load);
+    const machines = localOnly || checkout.interactionMode === "plan" ? [] : settings.machines;
+    const entries = jobs.map((job) => {
+      const index = invited.indexOf(job.name);
+      const existing = previousThreads.has(job.name)
+        ? readThreadShell(scopeThreadRef(environmentId, job.threadId))
+        : null;
+      const selection = existing && reply?.keepSettings ? existing.modelSelection : models[index]!;
+      return {
+        name: job.name,
+        messageId: job.messageId,
+        threadId: job.threadId,
+        state: job.state,
+        model: selection.model,
+        choice: selection,
+        resume: !!existing,
+        machine: machines[index % machines.length],
+      };
+    });
+    const address = decodeAddress(
       await request(repo, extend ? "extend" : "post", {
         key,
         lead,
         baseBranch: checkout.branch,
         space: sid,
         repositories,
-        workers: jobs.map(({ name, threadId, messageId, state }) => ({
-          name,
-          threadId,
-          messageId,
-          state,
-        })),
+        goal,
+        workers: entries,
         root: reply?.root,
         parent: reply?.parent,
         text: text.trim(),
+        launch: {
+          workspace: project.workspaceRoot,
+          invite: invited,
+          lead,
+          checkout,
+          attachments,
+          text,
+          mixed: pool,
+          keep: reply?.keepSettings,
+          joining: !!extend,
+          memory: team.memory,
+          isolated: !sharedPlan && (jobs.length > 1 || !!newWorktreeRoot),
+          repositories,
+        },
       }),
     );
-    if (
-      !/^[a-f0-9]{32}$/.test(info.folder) ||
-      ![info.root, info.id].every((id) => /^[a-f0-9]+:\d+$/.test(id))
-    )
-      throw new Error(gt`SwarmChat unavailable`);
-    for (const job of jobs) sending.add(job.messageId);
     refresh(repo);
-    // A successful channel post is durable, even if a provider declines one participant.
-    async function wake(job: Job, location: RelayCheckout, prepare?: string) {
-      const result = await dispatch(job, location, prepare);
-      sending.delete(job.messageId);
-      cancelled.delete(job.messageId);
-      refresh(repo);
-      return result;
-    }
-    async function dispatch(job: Job, location: RelayCheckout, prepare?: string) {
-      const { threadId, name, messageId } = job;
-      try {
-        if (cancelled.has(messageId)) {
-          await state(job, "stopped");
-          return;
+    return address;
+  };
+}
+
+const machine = Schema.Struct({
+  provider: Schema.Literals(["boat", "daytona"]),
+  sandbox: Schema.String,
+});
+const decodeQueued = Schema.decodeUnknownSync(
+  Schema.Struct({
+    ...Address.fields,
+    key: Schema.String,
+    space: Schema.String,
+    workers: Schema.Array(
+      Schema.Struct({
+        ...Worker.fields,
+        choice: ModelSelection,
+        resume: Schema.Boolean,
+        machine: Schema.optional(machine),
+      }),
+    ),
+    launch: Schema.Struct({
+      workspace: Schema.String,
+      invite: Schema.Array(Schema.String),
+      lead: Schema.optional(Schema.String),
+      checkout: Schema.Struct({
+        projectId: ProjectId,
+        modelSelection: ModelSelection,
+        branch: Schema.NullOr(Schema.String),
+        worktreePath: Schema.NullOr(Schema.String),
+        interactionMode: ProviderInteractionMode,
+        runtimeMode: RuntimeMode,
+      }),
+      attachments: Schema.Array(UploadChatImageAttachment),
+      text: Schema.String,
+      mixed: Schema.optional(Schema.Array(ModelSelection)),
+      keep: Schema.optional(Schema.Boolean),
+      joining: Schema.Boolean,
+      memory: Schema.String,
+      isolated: Schema.Boolean,
+      repositories: Schema.optional(Schema.Array(Schema.String)),
+    }),
+  }),
+);
+
+// One durable dispatch path for fresh and restored work. The native host owns the
+// queued -> starting transition. No T3 run is retried after ambiguous acceptance.
+function QueuePump({ project }: { project: EnvironmentProject }) {
+  const repo = projectKey(project);
+  const gt = useGT();
+  const { environmentId, id: projectId } = project;
+  const start = useOrchestrationCommand(startComposerTurn, { reportFailure: false });
+  const interrupt = useInterrupt();
+  const poll = useEffectEvent(async () => {
+    const raw = await request(repo, "queued", { exclude: [...sending] });
+    if (!raw) return false;
+    if (raw === "waiting") return true;
+    const info = decodeQueued(raw);
+    const { launch, key, workers } = info;
+    const team = readTeam(repo, info.space);
+    if (team.frozen) return false;
+    const providers = readEnvironmentProviders(environmentId);
+    if (!providers?.length) return true;
+    const available = launch.mixed?.filter((m) =>
+      providers.some(
+        (p) =>
+          p.instanceId === m.instanceId &&
+          p.models.some((model) => model.slug === m.model && !model.isCustom) &&
+          subscriptionReady(p, m.model, Date.now()),
+      ),
+    );
+    if (launch.mixed?.length && !workers.some((w) => w.resume) && !available?.length) return true;
+    const admissions = decodeAdmissions(
+      await request(repo, "admit", {
+        key,
+        pending: workers.map((w) => w.messageId),
+        cancelled: workers.filter((w) => cancelled.has(w.messageId)).map((w) => w.messageId),
+        parallel: team.parallel,
+      }),
+    );
+    for (const w of workers) {
+      if (admissions[w.messageId] !== "starting") continue;
+      const job: Job = {
+        ...w,
+        key,
+        environmentId,
+        projectId,
+        state: "starting",
+        expires: Date.now() + 86400000,
+      };
+      const { messageId, threadId, name } = w;
+      sending.add(messageId);
+      async function dispatch() {
+        if (cancelled.has(messageId)) return state(job, "stopped");
+        const previous = w.resume ? readThreadShell(scopeThreadRef(environmentId, threadId)) : null;
+        if (
+          project.workspaceRoot !== launch.workspace ||
+          projectId !== launch.checkout.projectId ||
+          (w.resume &&
+            (!previous ||
+              previous.archivedAt ||
+              previous.deletedAt ||
+              previous.projectId !== projectId)) ||
+          !/^[a-f0-9]{32}$/.test(info.folder) ||
+          ![info.id, info.root].every((id) => /^[a-f0-9]+:\d+$/.test(id)) ||
+          !/^[a-z][a-z0-9_]{0,23}$/i.test(name)
+        )
+          throw new Error("Assignment no longer valid");
+        let choice = w.choice;
+        if (available && !w.resume) {
+          const next = available.find((m) => m.instanceId === choice.instanceId) ?? available[0];
+          if (!next) throw new Error("No signed-in model");
+          choice = next;
         }
-        const resume = !!reply?.peers.some((a) => a.threadId === threadId);
+        const checkout =
+          previous && launch.keep
+            ? previous
+            : {
+                ...(previous ?? launch.checkout),
+                modelSelection: choice,
+                runtimeMode: launch.checkout.runtimeMode,
+                interactionMode: launch.checkout.interactionMode,
+              };
         const input = discussionTurn({
           room: { speaker: name, remaining: 0, queue: [], open: true },
-          request: text,
-          attachments,
+          request: launch.text,
+          attachments: [...launch.attachments],
           threadId,
           messageId,
           createdAt: new Date().toISOString(),
           groupId: key,
-
-          checkout: location,
-          resume,
-          newWorktreeRoot: prepare,
-          repositories,
-          project: team,
+          checkout,
+          resume: w.resume,
+          newWorktreeRoot: launch.isolated && !w.resume ? launch.workspace : undefined,
+          repositories: launch.repositories,
+          project: { ...team, memory: launch.memory },
           board: {
-            joining: !!extend,
+            joining: launch.joining,
             root: info.root,
             id: info.id,
-            invited,
-            lead,
+            invited: launch.invite,
+            lead: launch.lead,
+            spaces: team.rooms
+              .filter((r) => r.id !== info.space && !r.archived && !r.paused)
+              .map((r) => (r.id ? swarmHandle(r.name) : "general")),
+            cloud: w.machine?.provider,
             command:
               '"$HOME/Library/Application Support/Relay/SwarmChat/' +
               info.folder +
@@ -831,91 +1072,68 @@ export function usePostBoard() {
         });
         const result = await start({
           environmentId,
-          input: resume ? { ...input, dispatchMode: "auto" } : input,
+          input: w.resume ? { ...input, dispatchMode: "auto" } : input,
         });
-        if (result._tag === "Failure") return failed(job);
+        if (result._tag === "Failure") throw new Error("T3 declined the assignment");
         remember(job);
-        await state(job, "running").catch(() => refresh(repo));
+        await request(repo, "state", {
+          key,
+          messageId,
+          state: "running",
+          model: checkout.modelSelection.model,
+        }).catch(() => refresh(repo));
         if (cancelled.has(messageId)) await interrupt(environmentId, threadId, job, true);
-        return true;
-      } catch {
-        return failed(job);
       }
-    }
-    async function failed(job: Job) {
-      const { name } = job;
-      await state(job, "failed").catch(() =>
-        toastManager.add({ type: "error", title: gt`SwarmChat unavailable` }),
-      );
-      toastManager.add({
-        type: "error",
-        title: gt`Could not start ${{ name }}. Check your provider.`,
-      });
-      return false;
-    }
-    async function launch() {
-      // A fresh T3 worktree per concurrent writer. A reply resumes each
-      // participant's own checkout, never a teammate's working directory.
-      const isolate = !sharedPlan && (jobs.length > 1 || !!newWorktreeRoot);
-      const startOne = (job: Job) => {
-        const previous = reply?.peers.find((w) => w.threadId === job.threadId);
-        const existing =
-          previous && readThreadShell(scopeThreadRef(environmentId, previous.threadId));
-        if (existing)
-          return wake(
-            job,
-            reply?.keepSettings
-              ? existing
-              : {
-                  ...existing,
-                  modelSelection: checkout.modelSelection,
-                  runtimeMode: checkout.runtimeMode,
-                  interactionMode: checkout.interactionMode,
-                },
-          );
-        return wake(job, checkout, isolate ? project.workspaceRoot : undefined);
-      };
-      // Ask once per assignment, not once per queued worker. The host grants
-      // slots across Home tasks and checks the lead's plan before workers start.
-      const waiting = new Set(jobs);
-      try {
-        while (waiting.size) {
-          const pending = Array.from(waiting, (job) => job.messageId);
-          const admissions = decodeAdmissions(
-            await request(repo, "admit", {
-              key,
-              pending,
-              cancelled: pending.filter((id) => cancelled.has(id)),
-              parallel: readTeam(repo).parallel,
-            }),
-          );
-          for (const job of waiting) {
-            const result = admissions[job.messageId];
-            if (!result) continue;
-            waiting.delete(job);
-            if (result === "starting") {
-              void startOne({ ...job, state: "starting" });
-            } else {
-              sending.delete(job.messageId);
-              cancelled.delete(job.messageId);
-            }
-          }
-          if (Object.keys(admissions).length) refresh(repo);
-          if (waiting.size) await new Promise((resolve) => window.setTimeout(resolve, 1500));
-        }
-      } catch (error) {
-        for (const job of waiting) {
-          sending.delete(job.messageId);
-          cancelled.delete(job.messageId);
+      void dispatch()
+        .catch(async () => {
           await state(job, "failed").catch(() => {});
-        }
-        throw error;
-      }
+          toastManager.add({
+            type: "error",
+            title: gt`Could not start ${{ name }}. Check your provider.`,
+          });
+        })
+        .finally(() => {
+          sending.delete(messageId);
+          cancelled.delete(messageId);
+          refresh(repo);
+        });
     }
-    void launch().catch(() =>
-      toastManager.add({ type: "error", title: gt`SwarmChat unavailable` }),
-    );
-  };
+    if (Object.keys(admissions).length) refresh(repo);
+    return true;
+  });
+  // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- Subscribe to durable queue changes independently of the current screen.
+  useEffect(() => {
+    let live = true,
+      busy = false,
+      dirty = false;
+    let timer: number;
+    async function pump() {
+      if (!live) return;
+      if (busy) {
+        dirty = true;
+        return;
+      }
+      busy = true;
+      window.clearTimeout(timer);
+      let delay = 20000;
+      try {
+        if (await poll()) delay = 1500;
+      } catch {
+        delay = 5000;
+      }
+      busy = false;
+      if (live) timer = window.setTimeout(pump, dirty ? 200 : delay);
+      dirty = false;
+    }
+    changed.addEventListener(repo, pump);
+    void pump();
+    return () => {
+      live = false;
+      window.clearTimeout(timer);
+      changed.removeEventListener(repo, pump);
+    };
+  }, [repo]);
+  return null;
 }
 
 const decodeReview = Schema.decodeUnknownSync(

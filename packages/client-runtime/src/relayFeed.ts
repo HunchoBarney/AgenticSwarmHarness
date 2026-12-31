@@ -267,6 +267,8 @@ export function boardLead(invited: readonly string[], preferred?: string) {
 
 export type BoardAddress = {
   joining?: boolean;
+  spaces?: string[];
+  cloud?: string | undefined;
   lead?: string | undefined;
   id: string;
   root: string;
@@ -316,6 +318,33 @@ function boardPrompt(speaker: string, board: BoardAddress) {
             id +
             " NAME 'message'",
           "Answer DMs with the same dm command. Share useful conclusions on Home without quoting private messages. Assistant responses are public. Avoid routine acknowledgments.",
+        ]
+      : []),
+    ...(board.spaces?.length
+      ? [
+          "For public cross-team coordination use " +
+            command +
+            " share " +
+            id +
+            " SWARM 'update'. Other swarms: " +
+            board.spaces.join(", ") +
+            ". This posts publicly to that group and to this thread. Share facts only, never private details.",
+        ]
+      : []),
+    "To recommend a concrete fix or reusable project skill for human review use " +
+      command +
+      " propose " +
+      id +
+      " issue|skill 'short title' 'Markdown with evidence, steps and verification'. Choose just one kind. Do not repeat existing proposals.",
+    ...(board.cloud
+      ? [
+          "Use the configured " +
+            board.cloud +
+            " sandbox for isolated verification of a reviewed commit when appropriate. From the repository run " +
+            command +
+            " run " +
+            id +
+            " 'test command'. This uploads a copy of committed files to the selected machine. Never include secrets. Report the commit and result.",
         ]
       : []),
     "Check others' claims before editing. Respect the user's mode and permissions. In an isolated worktree commit only your own reviewed files on your assigned branch if authorized. Never merge or push.",
@@ -902,4 +931,109 @@ export function swarmOverview<A extends RelayAgent & { readonly paused: boolean 
     ),
   );
   return { members, objectives };
+}
+
+type Account = Pick<
+  import("@t3tools/contracts/server").ServerProvider,
+  "auth" | "usageLimits" | "instanceId" | "driver" | "models" | "enabled" | "status"
+>;
+type Choice = RelayCheckout["modelSelection"];
+
+export function subscriptionReady(p: Account, slug: string, now: number) {
+  const kind = p.auth.type?.toLowerCase() ?? "";
+  if (
+    !p.enabled ||
+    p.status !== "ready" ||
+    p.auth.status !== "authenticated" ||
+    p.auth.endpoint ||
+    p.auth.endpointUnknown
+  )
+    return false;
+  if (
+    p.driver === "codex"
+      ? !kind.startsWith("chatgpt")
+      : p.driver !== "claudeAgent" ||
+        !/^(max|ultra|pro|team|enterprise|claudeai|claude\.ai)/.test(kind)
+  )
+    return false;
+  return !p.usageLimits?.windows.some(
+    (w) =>
+      w.usedPercent >= 100 &&
+      (!w.modelIds?.length || w.modelIds.includes(slug)) &&
+      (!w.resetsAt || Date.parse(w.resetsAt) > now),
+  );
+}
+
+// Never fabricate a model ID or a credential. Use the actual catalog of each signed-in T3 instance.
+export function subscriptionModels(catalog: readonly Account[], now: number): Choice[] {
+  const models: Choice[] = [];
+  for (const kind of ["codex", "claudeAgent"]) {
+    for (const p of catalog) {
+      if (p.driver !== kind) continue;
+      const model = p.models.find(
+        (m) =>
+          !m.isCustom &&
+          (kind === "codex" ? /gpt[- ]?6[.-]3[- ]astra/i : /opus[- ]5[.-]6/i).test(
+            m.slug + " " + m.name,
+          ),
+      );
+      if (!model || !subscriptionReady(p, model.slug, now)) continue;
+      const id = kind === "codex" ? "reasoningEffort" : "effort";
+      const desc = model.capabilities?.optionDescriptors?.find((d) => d.id === id);
+      if (desc?.type === "select" && !desc.options.some((o) => o.id === "high")) continue;
+      models.push({
+        instanceId: p.instanceId,
+        model: model.slug,
+        options: [{ id, value: "high" }],
+      });
+      break;
+    }
+  }
+  return models;
+}
+
+export function distributeModels(
+  names: readonly string[],
+  pool: readonly Choice[],
+  busy: readonly string[],
+) {
+  const counts = new Map(
+    pool.map((p) => [p.instanceId, busy.filter((id) => id === p.instanceId).length]),
+  );
+  return names.map(() => {
+    const p = pool.reduce((a, b) =>
+      counts.get(a.instanceId)! <= counts.get(b.instanceId)! ? a : b,
+    );
+    counts.set(p.instanceId, counts.get(p.instanceId)! + 1);
+    return p;
+  });
+}
+
+export function relayTrace(data: OrchestrationV2ThreadProjection, runId: string) {
+  return data.turnItems
+    .filter((i) => i.runId === runId && i.type !== "reasoning")
+    .map((i) => ({
+      action: i.type,
+      detail:
+        i.type === "file_change"
+          ? i.fileName
+          : i.type === "command_execution"
+            ? (i.input
+                .trim()
+                .match(
+                  /^(git|node|npm|npx|pnpm|bun|yarn|vp|go|cargo|python3?|pytest|swift|make|cmake|xcodebuild|ls|rg|cat|sed|find|sh|bash|zsh)(?:\s|$)/,
+                )?.[1] ?? "command") +
+              " · " +
+              (i.exitCode ?? i.status)
+            : i.status,
+      evidence: {
+        item: i.id,
+        run: runId,
+        ordinal: i.ordinal,
+        status: i.status,
+        exit: i.type === "command_execution" ? i.exitCode : undefined,
+        started: i.startedAt ? String(i.startedAt) : undefined,
+        ended: i.completedAt ? String(i.completedAt) : undefined,
+      },
+    }));
 }

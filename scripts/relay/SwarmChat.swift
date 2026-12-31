@@ -38,12 +38,12 @@ private final class BoardPipe: @unchecked Sendable {
             input = request.fileHandleForWriting
             output = response.fileHandleForReading
         }
-        guard let input, let output, !text.contains("\n"), text.utf8.count < 4_194_304 else {
+        guard let input, let output, !text.contains("\n"), text.utf8.count < 40_000_000 else {
             throw Failure.unavailable
         }
         try input.write(contentsOf: Data((text + "\n").utf8))
         var result = Data()
-        while result.count < 32_000_000 {
+        while result.count < 48_000_000 {
             let part = output.availableData
             if part.isEmpty { throw Failure.unavailable }
             result.append(part)

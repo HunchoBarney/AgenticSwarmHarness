@@ -173,9 +173,10 @@ export function AgentDirectory({
   const [scaling, scale] = useState(false);
   const [selected, select] = useState<string[]>([]);
   const [observer, observe] = useState("");
-  const chat = observer
-    ? board.messages.filter((m) => m.author === observer || m.seen.includes(observer))
-    : board.messages;
+  const chat =
+    observer && team.roster.some((m) => !m.retired && m.name === observer)
+      ? board.messages.filter((m) => m.author === observer || m.seen.includes(observer))
+      : board.messages;
   const [query, search] = useState("");
   const [sort, order] = useState("roster");
   const interrupt = useInterrupt();
@@ -327,11 +328,13 @@ export function AgentDirectory({
                   onChange={(e) => observe(e.target.value)}
                 >
                   <option value="">{gt`All activity`}</option>
-                  {team.roster.map((a) => (
-                    <option key={a.name} value={a.name}>
-                      {a.name}
-                    </option>
-                  ))}
+                  {team.roster
+                    .filter((a) => !a.retired)
+                    .map((a) => (
+                      <option key={a.name} value={a.name}>
+                        {a.name}
+                      </option>
+                    ))}
                 </select>
                 {observer && (
                   <span className="text-muted-foreground">

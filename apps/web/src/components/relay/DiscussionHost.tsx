@@ -1,3 +1,4 @@
+import { GoalServices } from "./GoalRunner";
 import { RuntimeMode } from "@t3tools/contracts/providerPolicy";
 import { useEffect } from "react";
 import * as Schema from "effect/Schema";
@@ -248,6 +249,7 @@ export function DiscussionHost() {
   return (
     <>
       <BoardReporters />
+      <GoalServices />
       {active.map((entry) =>
         connected.includes(entry.environmentId) ? (
           <DiscussionWatcher key={entry.messageId} entry={entry} />

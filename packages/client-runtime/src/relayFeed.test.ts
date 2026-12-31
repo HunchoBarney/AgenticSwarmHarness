@@ -1,7 +1,10 @@
+import { ProviderInstanceId, ProviderDriverKind } from "@t3tools/contracts/providerInstance";
 import { describe, expect, it } from "vite-plus/test";
 import { EnvironmentId, MessageId, RunId, ThreadId } from "@t3tools/contracts/baseSchemas";
 import type { OrchestrationV2ConversationMessage } from "@t3tools/contracts/orchestrationV2";
 import {
+  distributeModels,
+  subscriptionModels,
   assignedAgent,
   swarmOverview,
   availablePeers,
@@ -546,4 +549,46 @@ it("routes mentions to a single project room and pins replies to the original ro
     first.map((p) => p.name),
   );
   expect(new Set([...first, ...other].map((p) => p.name)).size).toBe(128);
+});
+
+it("mixes signed-in subscriptions and respects model-specific limits and active load", () => {
+  const profile = (driver: string, type: string, slug: string) => ({
+    driver: ProviderDriverKind.make(driver),
+    instanceId: ProviderInstanceId.make(driver),
+    enabled: true,
+    status: "ready" as const,
+    auth: { status: "authenticated" as const, type },
+    models: [{ slug, name: slug, isCustom: false, capabilities: null }],
+  });
+  const codex = profile("codex", "chatgpt", "gpt-6.3-astra");
+  const opus = profile("claudeAgent", "max", "claude-opus-5-6");
+  const now = Date.parse("2026-06-20T00:00:00Z");
+  const pool = subscriptionModels([codex, opus], now);
+  expect(pool.map((m) => m.options)).toEqual([
+    [{ id: "reasoningEffort", value: "high" }],
+    [{ id: "effort", value: "high" }],
+  ]);
+  const names = relayPeers.map((p) => p.name);
+  const jobs = distributeModels(names, pool, []);
+  expect(jobs.filter((j) => j.instanceId === opus.instanceId)).toHaveLength(4);
+  expect(
+    distributeModels(["one", "two"], pool, ["codex", "codex"]).map((j) => j.instanceId),
+  ).toEqual(["claudeAgent", "claudeAgent"]);
+  const limited = {
+    ...opus,
+    usageLimits: {
+      checkedAt: "2026-06-20T00:00:00Z",
+      windows: [{ id: "week", kind: "weekly" as const, label: "limit", usedPercent: 100 }],
+    },
+  };
+  expect(subscriptionModels([codex, limited], now)).toEqual([pool[0]]);
+  expect(
+    subscriptionModels(
+      [
+        { ...codex, auth: { ...codex.auth, endpoint: "custom" } },
+        { ...opus, auth: { ...opus.auth, type: "apiKey" } },
+      ],
+      now,
+    ),
+  ).toEqual([]);
 });

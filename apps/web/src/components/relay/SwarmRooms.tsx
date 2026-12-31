@@ -137,7 +137,7 @@ export function RoomEditor({
     edit: setPurpose,
     busy: false,
   });
-  const target = room ? room.profiles.length : swarmSize(Number(size), 0);
+  const target = room ? room.profiles.filter((p) => !p.retired).length : swarmSize(Number(size), 0);
   const count = Number(slots);
   const participants = Math.min(target, swarmSize(Number(perTask), 0));
   const handle = swarmHandle(name);

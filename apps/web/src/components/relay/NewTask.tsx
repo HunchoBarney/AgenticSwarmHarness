@@ -9,6 +9,8 @@ import {
   type RelayAgent,
   availablePeers,
   boardLead,
+  distributeModels,
+  feedStatus,
   boardRecipients,
   resolveSwarmAddress,
   swarmHandle,
@@ -295,6 +297,24 @@ export function NewTask({
     close,
   });
   const { provider, selection, mode, modeAllowed } = tools;
+  const [balance, setBalance] = useLocalStorage("relay.mixed.v1." + scope, true, Schema.Boolean);
+  const canMix =
+    !solo &&
+    hasBoard() &&
+    !reply &&
+    count > 1 &&
+    tools.connected.length === 2 &&
+    tools.available.length > 0 &&
+    tools.connected.some((m) => m.instanceId === selection?.instanceId);
+  const mixed = canMix && balance;
+  const load = threads
+    .filter((t) => t.environmentId === project?.environmentId && feedStatus(t) === "working")
+    .map((t) => t.modelSelection.instanceId);
+  const gpt = mixed
+    ? distributeModels(invited, tools.available, load).filter(
+        (m) => m.instanceId === tools.connected[0]?.instanceId,
+      ).length
+    : 0;
   async function attach(files: File[]) {
     if (busy.current || !files.length) return;
     busy.current = true;
@@ -400,6 +420,8 @@ export function NewTask({
           project,
           ...task,
           size,
+          pool: mixed ? tools.available : undefined,
+          load,
           space: route.id,
           sharedPlan,
           reply: reply
@@ -637,7 +659,27 @@ export function NewTask({
                     </>
                   )}
                   <div className="flex-1" />
-                  {!comment && online && tools.picker}
+                  {!comment && online && canMix && (
+                    <Button
+                      type="button"
+                      size="xs"
+                      variant={mixed ? "secondary" : "ghost"}
+                      aria-pressed={mixed}
+                      onClick={() => setBalance(!balance)}
+                      title={gt`GPT-6.3 Astra High + Opus 5.6 High`}
+                    >
+                      {mixed ? (
+                        <>
+                          <span className="size-1.5 rounded-full bg-primary" />
+                          {gpt} GPT <span className="size-1.5 rounded-full bg-warning" />
+                          {count - gpt} <T>Opus</T> · <T>High</T>
+                        </>
+                      ) : (
+                        <T>Auto mix</T>
+                      )}
+                    </Button>
+                  )}
+                  {!comment && online && !mixed && tools.picker}
                   {comment ? (
                     <Button type="submit" disabled={!prompt.trim()} size="sm">
                       <T>Post</T>

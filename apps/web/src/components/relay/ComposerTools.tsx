@@ -1,3 +1,5 @@
+import { useNowMinute } from "../../hooks/useNowMinute";
+import { subscriptionModels } from "@t3tools/client-runtime/relay-feed";
 import { useState } from "react";
 import { useNavigate } from "@tanstack/react-router";
 import { useMessages } from "gt-react";
@@ -202,7 +204,44 @@ export function useComposerTools(props: ToolProps) {
         resolveProviderSkillsForCwd(provider.snapshot, cwd).filter(isProviderSkillUserInvocable),
       )
     : [];
-  return { picker, permissions, provider, selection, mode, modeAllowed, skills, workspace, setup };
+  const now = Date.parse(useNowMinute() + ":00Z");
+  const accounts = ready.map((entry) => entry.snapshot);
+  const catalog = subscriptionModels(accounts, now);
+  // A full usage window can temporarily remove one choice without changing the user's auto-mix preference.
+  const connected = subscriptionModels(
+    accounts.map((p) => ({ ...p, usageLimits: undefined })),
+    now,
+  );
+  const first = useProviderRuntimeModeLimits(
+    runtimeModeLimitsTarget(environmentId, catalog[0]?.instanceId, cwd),
+  );
+  const second = useProviderRuntimeModeLimits(
+    runtimeModeLimitsTarget(environmentId, catalog[1]?.instanceId, cwd),
+  );
+  const available = catalog.filter((model, index) => {
+    const entry = ready.find((p) => p.instanceId === model.instanceId);
+    if (!entry) return false;
+    const supported = resolveCompatibleRuntimeMode(
+      "approval-required",
+      entry.snapshot.supportedRuntimeModes,
+    );
+    return resolveRuntimeModeOptions(supported.modes, policy, m, index === 0 ? first : second).some(
+      (option) => option.mode === mode && !option.disabledReason,
+    );
+  });
+  return {
+    available,
+    connected,
+    picker,
+    permissions,
+    provider,
+    selection,
+    mode,
+    modeAllowed,
+    skills,
+    workspace,
+    setup,
+  };
 }
 
 export function ReplyTools(props: ToolProps) {

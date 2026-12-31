@@ -6,6 +6,7 @@ import * as Schema from "effect/Schema";
 import {
   ArrowLeft,
   Bell,
+  Target,
   Bookmark,
   Blocks,
   ChartNoAxesColumn,
@@ -60,6 +61,7 @@ import { ProjectFavicon } from "../ProjectFavicon";
 import { useRelayLabels } from "./Identity";
 import { Dashboard, type Panel } from "./Dashboard";
 import { ConnectedApps } from "./ConnectedApps";
+import { Goals } from "./Goals";
 import { NewTask } from "./NewTask";
 import { projectKey, selectRelayProject, useRelayProjectKey } from "./project";
 import { useDiscussionLinks } from "./DiscussionHost";
@@ -79,7 +81,7 @@ import { Library } from "./Library";
 import { PostTime } from "./PostText";
 const widthSchema = Schema.NullOr(Schema.Finite);
 
-type View = "Home" | "needs-you" | "Bookmarks" | "Messages" | "Agents";
+type View = "Home" | "needs-you" | "Bookmarks" | "Messages" | "Agents" | "Goals";
 const bookmarkSchema = Schema.Array(Schema.String);
 const addRepository = () => openCommandPalette({ open: "add-project" });
 
@@ -217,7 +219,9 @@ export function RelayHome() {
     )
     .sort((a, b) => Date.parse(activityTime(b)) - Date.parse(activityTime(a)));
   const combined = view === "Home" && !space;
-  const roster = combined ? team.allMembers : team.roster;
+  const roster = (combined ? team.allMembers : team.roster).filter(
+    (member) => !member.retired || member.name === agentName,
+  );
   const names = new Set(roster.map((m) => m.name));
   const localThreads = threads.filter((t) => {
     const agent = agentOf(t);
@@ -245,6 +249,7 @@ export function RelayHome() {
   const needs = alerts.length + threads.filter((t) => feedStatus(t) === "needs-you").length;
   const search = query.trim().toLowerCase();
   const entries = threads.filter((t) => {
+    if (view === "Goals") return false;
     const agent = agentOf(t);
     if ((view === "Home" || view === "Agents") && (board.loading || boardThreads.has(t.id)))
       return false;
@@ -280,8 +285,9 @@ export function RelayHome() {
     )
       closePanel();
     if (next === "needs-you") markSeen(board.data.mentions);
-    if (next === "Agents" && !name) closePanel();
-    if (view === "Agents" && next === "Home" && !activeDesk?.visible) setDesk(null);
+    if ((next === "Agents" && !name) || next === "Goals") closePanel();
+    if ((view === "Agents" || view === "Goals") && next === "Home" && !activeDesk?.visible)
+      setDesk(null);
     setView(next);
     setFocus(null);
     setAgentName(name);
@@ -374,6 +380,10 @@ export function RelayHome() {
                 <SidebarMenuButton isActive={view === "Messages"} onClick={() => show("Messages")}>
                   <Mail />
                   <T>Messages</T>
+                </SidebarMenuButton>
+                <SidebarMenuButton isActive={view === "Goals"} onClick={() => show("Goals")}>
+                  <Target />
+                  <T>Goals</T>
                 </SidebarMenuButton>
                 <SidebarMenuButton isActive={view === "Agents"} onClick={() => show("Agents")}>
                   <UsersRound />
@@ -469,7 +479,7 @@ export function RelayHome() {
                         ? gt`Notifications`
                         : labels[view]}
                   </h1>
-                  {(home || view === "Agents") && current && (
+                  {(home || view === "Agents" || view === "Goals") && current && (
                     <StopSwarm
                       project={current}
                       threads={threads}
@@ -520,20 +530,23 @@ export function RelayHome() {
                       {!current && <T>Add repository</T>}
                     </Button>
                   </div>
-                  {!chatting && view !== "Bookmarks" && (view !== "Agents" || agentName) && (
-                    <Button
-                      variant="ghost"
-                      size="icon-sm"
-                      aria-label={gt`Search tasks`}
-                      aria-pressed={searching}
-                      onClick={() => {
-                        setSearching(!searching);
-                        setQuery("");
-                      }}
-                    >
-                      <Search />
-                    </Button>
-                  )}
+                  {!chatting &&
+                    view !== "Goals" &&
+                    view !== "Bookmarks" &&
+                    (view !== "Agents" || agentName) && (
+                      <Button
+                        variant="ghost"
+                        size="icon-sm"
+                        aria-label={gt`Search tasks`}
+                        aria-pressed={searching}
+                        onClick={() => {
+                          setSearching(!searching);
+                          setQuery("");
+                        }}
+                      >
+                        <Search />
+                      </Button>
+                    )}
                   {current && (
                     <div className={styles["open-panel"]}>
                       <Button
@@ -613,7 +626,7 @@ export function RelayHome() {
                 <div hidden={!!chatting} className={styles["relay-timeline"]} ref={scroller}>
                   <div
                     className={
-                      view === "Agents" && !agentName
+                      (view === "Agents" && !agentName) || view === "Goals"
                         ? "mx-auto max-w-7xl"
                         : styles["timeline-inner"]
                     }
@@ -677,6 +690,20 @@ export function RelayHome() {
                           open={(id) => reveal({ tab: "thread", thread: id })}
                         />
                       )}
+                    {view === "Goals" && current && (
+                      <Goals
+                        key={repo}
+                        project={current}
+                        board={source.data}
+                        error={source.error}
+                        open={(id) => reveal({ tab: "thread", thread: id })}
+                        home={(root) => {
+                          chooseSpace("");
+                          show("Home");
+                          setFocus({ repo, title: gt`Conversation`, include: root });
+                        }}
+                      />
+                    )}
                     {view === "Agents" && current && (
                       <AgentDirectory
                         key={"agents:" + repo + ":" + space}
@@ -701,6 +728,7 @@ export function RelayHome() {
                       (view === "needs-you" && questions.size > 0) ||
                       (view === "Agents" && !!agentName)) &&
                       !entries.length) ||
+                    (view === "Goals" && current) ||
                     (view === "Agents" && !agentName && current) ||
                     (view === "Bookmarks" && current && !entries.length) ? null : !loaded &&
                       !entries.length ? (
@@ -760,7 +788,8 @@ export function RelayHome() {
                         );
                       })
                     )}
-                    {(view !== "Agents" || agentName) &&
+                    {view !== "Goals" &&
+                      (view !== "Agents" || agentName) &&
                       (timeline.length > limit ||
                         (!focused &&
                           board.data.more &&

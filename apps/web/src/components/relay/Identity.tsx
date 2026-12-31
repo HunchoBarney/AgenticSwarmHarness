@@ -96,5 +96,6 @@ export function useRelayLabels() {
     Bookmarks: gt`Bookmarks`,
     Messages: gt`Messages`,
     Agents: gt`Agents`,
+    Goals: gt`Goals`,
   };
 }
