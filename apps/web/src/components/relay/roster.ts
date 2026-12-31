@@ -24,10 +24,16 @@ const Profile = Schema.Struct({
   instructions: Schema.String,
   paused: Schema.Boolean,
   retired: Schema.optional(Schema.Boolean),
+  model: Schema.optional(ModelSelection),
+  mode: Schema.optional(RuntimeMode),
+  maxRuns: Schema.optional(Schema.Number),
+  draining: Schema.optional(Schema.Boolean),
 });
 export type Profile = typeof Profile.Type;
 const seatFields = {
   profiles: Schema.Array(Profile),
+  cursor: Schema.optional(Schema.Number),
+  defaultMode: Schema.optional(RuntimeMode),
   lead: Schema.optional(Schema.String),
   taskSize: Schema.optional(Schema.Number),
   parallel: Schema.optional(Schema.Number),
@@ -83,6 +89,8 @@ function spaces(data: Data) {
   const primary: SwarmRoom = {
     id: "",
     name: "Home",
+    cursor: data.cursor,
+    mode: data.defaultMode,
     purpose: "",
     profiles: [...profiles.values()],
     lead: data.lead,
@@ -121,7 +129,8 @@ function resolveTeam(data: Data, id = "") {
     parallel: Math.min(64, swarmSize(room.parallel)),
     history,
     allMembers,
-    agents: frozen ? [] : roster.filter((p) => !p.paused),
+    agents: frozen ? [] : roster.filter((p) => !p.paused && !p.retired),
+    cursor: room.cursor ?? 0,
     recall: data.recall ?? false,
     memory: [data.shareNotes ? data.notes.trim() : "", room.purpose.trim()]
       .filter(Boolean)
@@ -138,6 +147,13 @@ export function liveRooms(rooms: readonly SwarmRoom[]) {
     id: room.id,
     name: room.name,
     members: members(room),
+    draining:
+      room.archived || room.paused
+        ? []
+        : room.profiles.filter((p) => p.draining).map((p) => p.name),
+    limits: Object.fromEntries(
+      room.profiles.filter((p) => p.maxRuns).map((p) => [p.name, p.maxRuns]),
+    ),
     agents:
       room.archived || room.paused ? [] : room.profiles.filter((p) => !p.paused).map((p) => p.name),
     parallel: Math.min(64, swarmSize(room.parallel)),
@@ -163,6 +179,7 @@ export function useTeam(repo: string, id = "") {
           ...old,
           simple: true,
           lead: next.lead,
+          defaultMode: next.mode,
           profiles: next.profiles,
           taskSize: next.taskSize,
           parallel: next.parallel,
@@ -199,6 +216,18 @@ export function useTeam(repo: string, id = "") {
         };
       });
     },
+    forecast(target: number, busy: string[]) {
+      return scaleRoster(
+        team.room.profiles,
+        target,
+        team.lead,
+        busy,
+        reserved(team.rooms, id),
+      ).filter((p) => !p.paused);
+    },
+    defaultAccess(mode: RuntimeMode) {
+      modify((room) => ({ ...room, mode }));
+    },
     freeze(paused: boolean) {
       modify((room) => ({ ...room, paused }));
     },
@@ -211,7 +240,13 @@ export function useTeam(repo: string, id = "") {
     scale(target: number, taskSize: number, parallel: number, busy: string[]) {
       modify((room, rooms) => ({
         ...room,
-        profiles: scaleRoster(room.profiles, target, room.lead, busy, reserved(rooms, id)),
+        profiles: scaleRoster(room.profiles, target, room.lead, busy, reserved(rooms, id)).map(
+          (p) => ({
+            ...room.profiles.find((a) => a.name === p.name),
+            ...p,
+            draining: !!p.retired && busy.includes(p.name),
+          }),
+        ),
         taskSize: Math.min(target, swarmSize(taskSize)),
         parallel: swarmSize(parallel),
       }));
@@ -221,7 +256,7 @@ export function useTeam(repo: string, id = "") {
         ...room,
         lead: paused && room.lead && names.includes(room.lead) ? undefined : room.lead,
         profiles: room.profiles.map((p) =>
-          names.includes(p.name) ? { name: p.name, instructions: p.instructions, paused } : p,
+          names.includes(p.name) ? { ...p, paused, retired: false, draining: false } : p,
         ),
       }));
     },
@@ -251,4 +286,21 @@ export function useTeam(repo: string, id = "") {
       save((old) => ({ ...old, notes, shareNotes }));
     },
   };
+}
+
+export function advanceRoster(repo: string, id: string, amount: number) {
+  writeLocalStorageValue(
+    preferencesKey(repo),
+    (old) => {
+      if (!id) return { ...old, cursor: (old.cursor ?? 0) + amount };
+      return {
+        ...old,
+        rooms: old.rooms?.map((room) =>
+          room.id === id ? { ...room, cursor: (room.cursor ?? 0) + amount } : room,
+        ),
+      };
+    },
+    initial(repo),
+    Preferences,
+  );
 }

@@ -3,6 +3,7 @@ import type {
   EnvironmentThreadShell,
 } from "@t3tools/client-runtime/state/shell";
 import {
+  assignmentLive,
   activityTime,
   feedStatus,
   type RelayAgent,
@@ -22,7 +23,11 @@ import { Tooltip, TooltipPopup, TooltipTrigger } from "../ui/tooltip";
 import type { Panel } from "./Dashboard";
 import { Avatar, useRelayLabels } from "./Identity";
 import { SubscriptionUsage, ThreadTokens } from "./RepoInsights";
-import { type Snapshot, isActive, isStarting, useInterrupt } from "./Swarm";
+import { type Snapshot, isActive, useInterrupt } from "./Swarm";
+import { useRunLabels } from "./RunLabels";
+import { PostTime } from "./PostText";
+import { useOperations, ticketKey } from "./operations";
+import { projectKey } from "./project";
 import { TeamContext, type Profile } from "./roster";
 import styles from "./home.module.css";
 
@@ -37,6 +42,7 @@ export type SwarmProps = {
   profile: (name: string) => void;
   mention: (agent: RelayAgent) => void;
   update: (agent: Profile, lead: boolean) => void;
+  goal: (root: string) => void;
   allAgents: () => void;
 };
 type Props = SwarmProps & {
@@ -49,6 +55,8 @@ const statuses: SwarmStatus[] = [
   "working",
   "waiting",
   "limited",
+  "blocked",
+  "never_started",
   "failed",
   "offline",
   "idle",
@@ -60,7 +68,7 @@ function titleOf(job: SwarmJob) {
   return title.startsWith(job.name + " · ") ? title.slice(job.name.length + 3) : title;
 }
 function stoppable(job: SwarmJob) {
-  return (job.worker && isStarting(job.worker)) || (job.thread && isActive(job.thread));
+  return job.worker ? assignmentLive(job.worker) : !!job.thread && isActive(job.thread);
 }
 
 function AgentCell({
@@ -76,7 +84,7 @@ function AgentCell({
   const team = use(TeamContext);
   const labels = useRelayLabels();
   const { agent, primary, status, jobs } = member;
-  const { name, paused, instructions } = agent;
+  const { name, paused } = agent;
   const thread = primary?.thread;
   function open() {
     if (thread) actions.show({ tab: "thread", thread: thread.id });
@@ -91,7 +99,7 @@ function AgentCell({
         aria-label={name + " · " + labels[status]}
         data-status={status}
         data-muted={Boolean(actions.filtered && actions.filtered !== status)}
-        onClick={open}
+        onClick={() => actions.profile(name)}
         onKeyDown={openContextMenuFromKeyboard}
         onContextMenu={async (event) => {
           event.preventDefault();
@@ -108,7 +116,7 @@ function AgentCell({
               ...(!paused ? [{ id: "mention", label: gt`Mention ${{ name }}` }] : []),
               { id: "profile", label: gt`Agent profile` },
               { id: "toggle", label: paused ? gt`Resume` : gt`Pause new tasks` },
-              ...(running.length
+              ...(running.length === 1
                 ? [{ id: "stop", label: gt`Stop ${{ name }}`, destructive: true }]
                 : []),
             ],
@@ -120,8 +128,14 @@ function AgentCell({
           if (action === "changes" && thread) actions.show({ tab: "changes", thread: thread.id });
           if (action === "mention") actions.mention(agent);
           if (action === "toggle")
-            actions.update({ name, instructions, paused: !paused }, team.lead === name);
-          if (action === "stop") running.forEach(stop);
+            actions.update(
+              { ...agent, paused: !paused },
+              team.rooms.some((r) => r.lead === name),
+            );
+          if (action === "stop") {
+            if (running.length === 1) stop(running[0]!);
+            else actions.profile(name);
+          }
         }}
       >
         <Avatar agent={agent} size={25} />
@@ -165,7 +179,25 @@ export function SwarmOverview(props: Props) {
     mentions,
     notifications,
   } = props;
-  const { objectives } = swarm;
+  const [ops] = useOperations(projectKey(project));
+  const labelsForRun = useRunLabels();
+  const byRoot = new Map<string, Snapshot["tasks"][number]>();
+  for (const task of board.tasks)
+    if (!task.key.startsWith("peer-") && (!byRoot.has(task.root) || task.key.startsWith("issue-")))
+      byRoot.set(task.root, task);
+  const remaining = new Set(ops.tickets.filter((t) => t.status !== "done").map(ticketKey));
+  const objectives = swarm.objectives
+    .filter((o) => {
+      const t = byRoot.get(o.root);
+      return (
+        t && !ops.accepted.includes(t.key) && (!t.key.startsWith("issue-") || remaining.has(t.key))
+      );
+    })
+    .sort(
+      (a, b) =>
+        Number(b.jobs.some((j) => j.status === "failed" || j.status === "blocked")) -
+        Number(a.jobs.some((j) => j.status === "failed" || j.status === "blocked")),
+    );
   const members = swarm.members.filter((m) => !m.agent.retired || m.status !== "paused");
   const preview =
     members.length <= 64
@@ -182,7 +214,7 @@ export function SwarmOverview(props: Props) {
   }
   function open(job: SwarmJob) {
     if (job.thread) show({ tab: "thread", thread: job.id });
-    else if (job.root) focus(job.name, job.root);
+    else if (job.root) props.goal(job.root);
   }
   const requests = members.flatMap((m) => m.jobs.filter((j) => j.status === "needs-you"));
   const activePaths = new Set(
@@ -295,12 +327,12 @@ export function SwarmOverview(props: Props) {
           </div>
         )}
       </section>
-      <SubscriptionUsage project={project} threads={threads} />
+
       {!!objectives.length && (
         <section className="border-b border-border px-4 py-3 text-xs">
           <div className="mb-2 flex items-center gap-1.5">
             <h2 className="text-sm font-semibold">
-              <T>Active tasks</T>
+              <T>Work and blockers</T>
             </h2>
             <span className="text-muted-foreground">{objectives.length}</span>
             {!!activePaths.size && (
@@ -311,10 +343,18 @@ export function SwarmOverview(props: Props) {
             )}
           </div>
           {objectives.slice(0, all ? undefined : 3).map(({ root, lead, jobs }) => {
-            const title = titles.get(root) || titleOf(jobs[0]!) || gt`Home`;
-            const done = jobs.filter(
-              (j) => j.thread?.latestRun?.status === "completed" && j.status === "idle",
-            ).length;
+            const task = byRoot.get(root);
+            const title = task?.title || titles.get(root) || titleOf(jobs[0]!) || gt`Home`;
+            const stopped = task?.workers.filter((w) => w.state === "never_started").length ?? 0;
+            const blocked = task?.workers.find(
+              (w) =>
+                ["blocked", "failed", "interrupted", "cancelled", "rolled_back"].includes(
+                  w.state ?? "",
+                ) ||
+                (!!w.reason && w.reason !== "waiting_plan" && w.reason !== "capacity"),
+            );
+            const working = jobs.filter((j) => j.status === "working").length;
+            const latest = board.messages.findLast((m) => m.root === root && !m.human);
             return (
               <Collapsible key={root} className="my-1">
                 <div className="flex items-start gap-1">
@@ -325,15 +365,33 @@ export function SwarmOverview(props: Props) {
                     <ChevronRight className="size-3.5 group-aria-expanded:rotate-90" />
                   </CollapsibleTrigger>
                   <button
-                    onClick={() => focus(title, root)}
+                    onClick={() => props.goal(root)}
                     className="min-w-0 flex-1 text-start leading-5 hover:underline"
                   >
                     <span className="block truncate font-medium">{title}</span>
-                    <span className="flex gap-2 text-muted-foreground">
-                      {lead && <span className="truncate">{gt`${{ name: lead }} leads`}</span>}
-                      <span className="shrink-0 tabular-nums">
-                        {done}/{jobs.length} <T>Completed</T>
+                    <span className="flex flex-wrap gap-x-2 text-muted-foreground">
+                      {lead && <span>{gt`${{ name: lead }} leads`}</span>}
+                      <span>{gt`${{ count: working }} running`}</span>
+                      {!!stopped && (
+                        <span>
+                          {stopped} <T>Never started</T>
+                        </span>
+                      )}
+                      {task && <PostTime timestamp={latest?.at ?? task.at} />}
+                    </span>
+                    {blocked && (
+                      <span className="block break-words text-warning">
+                        {blocked.name} · {blocked.provider ? blocked.provider + " · " : ""}
+                        {labelsForRun.reason(blocked.reason) ||
+                          labelsForRun.state(blocked.state)}{" "}
+                        {blocked.error}
                       </span>
+                    )}
+                    {latest && (
+                      <span className="line-clamp-2 text-muted-foreground">{latest.text}</span>
+                    )}
+                    <span className="text-primary">
+                      {blocked ? gt`Inspect blocker` : gt`Open goal`}
                     </span>
                   </button>
                 </div>
@@ -386,6 +444,7 @@ export function SwarmOverview(props: Props) {
           )}
         </section>
       )}
+      <SubscriptionUsage project={project} threads={threads} />
     </>
   );
 }

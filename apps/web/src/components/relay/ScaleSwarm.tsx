@@ -1,6 +1,17 @@
 import { useState } from "react";
 import { T, useGT } from "gt-react";
-import { maxSwarmSize, swarmSize, swarmSizes } from "@t3tools/client-runtime/relay-feed";
+import { isRuntimeModeAbove } from "@t3tools/contracts/providerPolicy";
+import { useRunLabels } from "./RunLabels";
+import { projectKey } from "./project";
+import { toastManager } from "../ui/toast";
+import {
+  assignmentLive,
+  boardRecipients,
+  boardLead,
+  maxSwarmSize,
+  swarmSize,
+  swarmSizes,
+} from "@t3tools/client-runtime/relay-feed";
 import type { EnvironmentProject } from "@t3tools/client-runtime/state/shell";
 import { Button } from "../ui/button";
 import { Input } from "../ui/input";
@@ -14,7 +25,7 @@ import {
 } from "../ui/dialog";
 import { Label } from "../ui/label";
 import { Select, SelectItem, SelectPopup, SelectTrigger, SelectValue } from "../ui/select";
-import { usePostBoard, type Snapshot } from "./Swarm";
+import { request, usePostBoard, type Snapshot } from "./Swarm";
 import type { Swarm } from "./SwarmOverview";
 import type { useTeam } from "./roster";
 
@@ -38,19 +49,41 @@ export function ScaleSwarm({
   const [join, setJoin] = useState("");
   const [pending, setPending] = useState(false);
   const [error, setError] = useState(false);
+  const [resized, saved] = useState(false);
+  const [cancelQueue, cancel] = useState(false);
+  const labels = useRunLabels();
   const post = usePostBoard();
   const target = swarmSize(Number(size), 0);
   const cap = swarmSize(Number(parallel), 0);
   const perTask = Math.min(target, swarmSize(Number(defaults), 0));
-  const active = swarm.members.filter((m) =>
-    ["working", "waiting", "needs-you"].includes(m.status),
+  const active = board.tasks
+    .filter((t) => (t.space ?? "") === team.room.id)
+    .flatMap((t) => t.workers.filter(assignmentLive));
+  const busy = [
+    ...new Set([
+      ...active.map((w) => w.name),
+      ...swarm.members
+        .filter((m) => ["working", "waiting", "needs-you"].includes(m.status))
+        .map((m) => m.agent.name),
+    ]),
+  ];
+  const forecast = target
+    ? team.forecast(target, busy).map((a) => ({ ...a, handle: a.name.toLowerCase(), color: "" }))
+    : [];
+  const next = boardRecipients("", forecast, perTask, team.lead, [], undefined, team.cursor);
+  const leader = boardLead(next, team.lead);
+  const draining = busy.filter(
+    (n) => team.agents.some((a) => a.name === n) && !forecast.some((p) => p.name === n),
   );
+  const queued = active.filter((w) => draining.includes(w.name) && w.state === "queued");
   const possible = board.tasks.flatMap((task) => {
     if (
+      (task.space ?? "") !== team.room.id ||
       !task.lead ||
+      task.missingPlan ||
       task.key.startsWith("peer-") ||
       task.workers.length >= target ||
-      !task.workers.every((w) => team.agents.some((a) => a.name === w.name))
+      !task.workers.every((w) => forecast.some((a) => a.name === w.name))
     )
       return [];
     const group = swarm.objectives.find((o) => o.root === task.root);
@@ -72,6 +105,7 @@ export function ScaleSwarm({
     return [{ task, lead, root }];
   });
   const extension = possible.find((p) => p.task.key === join);
+  const joining = forecast.filter((a) => !extension?.task.workers.some((w) => w.name === a.name));
   const delta = target - team.agents.length;
   function resize(next: string) {
     setSize(next);
@@ -83,12 +117,18 @@ export function ScaleSwarm({
     setPending(true);
     setError(false);
     try {
-      team.scale(
-        target,
-        perTask,
-        cap,
-        active.map((m) => m.agent.name),
-      );
+      if (!resized) {
+        if (cancelQueue)
+          for (const w of queued) {
+            await request(projectKey(project), "stop", {
+              threadId: w.threadId,
+              messageId: w.messageId,
+              queuedOnly: true,
+            });
+          }
+        team.scale(target, perTask, cap, busy);
+        saved(true);
+      }
       if (extension) {
         const { task, lead, root } = extension;
         await post({
@@ -109,6 +149,10 @@ export function ScaleSwarm({
           newWorktreeRoot: project.workspaceRoot,
         });
       }
+      toastManager.add({
+        type: "success",
+        title: extension ? gt`Team saved · Joined task` : gt`Team saved`,
+      });
       close();
     } catch {
       setError(true);
@@ -136,7 +180,7 @@ export function ScaleSwarm({
             </DialogTitle>
           </DialogHeader>
           <DialogPanel>
-            <div className="flex flex-col gap-4">
+            <fieldset disabled={pending || resized} className="flex min-w-0 flex-col gap-4">
               <div className="text-xs truncate text-muted-foreground">
                 {project.title} · {gt`${{ count: team.agents.length }} available on Home`}
               </div>
@@ -209,6 +253,29 @@ export function ScaleSwarm({
                   <T>Extra participants wait for a free slot. @mentions choose who joins.</T>
                 </div>
               </div>
+              {!!target && !!draining.length && (
+                <div className="grid gap-1 text-xs text-warning">
+                  <p>
+                    <T>Finishing existing work</T> · {draining.join(", ")}
+                  </p>
+                  {!!queued.length && (
+                    <label className="flex items-center gap-2">
+                      <input
+                        type="checkbox"
+                        checked={cancelQueue}
+                        onChange={(e) => cancel(e.target.checked)}
+                      />
+                      <T>Cancel queued assignments instead</T> ({queued.length})
+                    </label>
+                  )}
+                </div>
+              )}
+              {!!next.length && (
+                <p className="max-h-20 overflow-auto text-xs text-muted-foreground">
+                  <T>Next task</T> · {next.join(", ")}
+                  {leader && <> · {gt`${{ name: leader }} leads`}</>}
+                </p>
+              )}
               {(possible.length > 0 || join) && (
                 <div className="grid gap-2">
                   <Label>
@@ -242,10 +309,23 @@ export function ScaleSwarm({
               <p className="text-xs text-muted-foreground">
                 {extension ? (
                   <>
-                    {gt`Join this task with ${{ count: target - extension.task.workers.length }} more agents using the lead’s model and permissions.`}
-                    <br />
-                    {extension.lead.modelSelection.model} · {extension.lead.runtimeMode} ·{" "}
-                    {extension.task.baseBranch}
+                    <T>Shared thread and plan · No prior attachments</T> ·{" "}
+                    {extension.task.baseBranch ?? extension.task.repositories?.join(", ")}
+                    {joining.map((a) => {
+                      const profile = team.roster.find((p) => p.name === a.name);
+                      const mode = extension.lead.runtimeMode;
+                      return (
+                        <span className="block" key={a.name}>
+                          {a.name} · {profile?.model?.model ?? extension.lead.modelSelection.model}{" "}
+                          ·{" "}
+                          {labels.mode(
+                            profile?.mode && isRuntimeModeAbove(mode, profile.mode)
+                              ? profile.mode
+                              : mode,
+                          )}
+                        </span>
+                      );
+                    })}
                   </>
                 ) : join ? (
                   gt`This task is no longer available.`
@@ -253,19 +333,27 @@ export function ScaleSwarm({
                   gt`No new task will be started. Running agents can finish their current work.`
                 )}
               </p>
-              {error && (
-                <p role="alert" className="text-xs text-destructive">
-                  <T>Could not finish scaling. Check team size and task status before retrying.</T>
-                </p>
-              )}
-            </div>
+            </fieldset>
+            {error && (
+              <p role="alert" className="text-xs text-destructive">
+                {resized
+                  ? gt`Team saved. Could not join this task. Retry joining only.`
+                  : gt`Could not finish scaling. Check team size and task status before retrying.`}
+              </p>
+            )}
           </DialogPanel>
           <DialogFooter>
             <Button type="button" variant="ghost" disabled={pending} onClick={close}>
               <T>Cancel</T>
             </Button>
             <Button type="submit" disabled={!valid || pending}>
-              {join ? gt`Scale and join` : delta && target ? gt`Scale to ${{ target }}` : gt`Save`}
+              {resized
+                ? gt`Retry join`
+                : join
+                  ? gt`Scale and join`
+                  : delta && target
+                    ? gt`Scale to ${{ target }}`
+                    : gt`Save`}
             </Button>
           </DialogFooter>
         </form>

@@ -39,7 +39,39 @@ export function SubscriptionUsage({ project, threads }: Pick<Props, "project" | 
   const sources = useServerConfigs().get(environmentId)?.usageLimitSources ?? [];
   const showUsed = useClientSettings((settings) => settings.usageLimitsShowUsed);
   return (
-    <section className="group/subscription border-b border-border pb-2">
+    <details className="group/subscription border-b border-border px-1">
+      <summary className="cursor-pointer px-3 py-3 text-xs">
+        <span className="font-medium">
+          <T>Usage limits</T>
+        </span>
+        {providers
+          .filter((p) => p.enabled && p.usageLimits?.windows.length)
+          .map((p) => {
+            const window =
+              p.usageLimits?.windows.find((w) => w.kind === "weekly" && !w.modelIds?.length) ??
+              p.usageLimits?.windows[0];
+            if (!window) return null;
+            return (
+              <span
+                className="ms-3 inline-flex items-center gap-1 text-muted-foreground"
+                key={p.instanceId}
+                aria-label={window.label}
+              >
+                {p.driver === "claudeAgent"
+                  ? "Claude"
+                  : p.driver === "codex"
+                    ? "Codex"
+                    : p.instanceId}
+                <strong className="font-mono font-normal text-foreground">
+                  {Math.round(showUsed ? window.usedPercent : 100 - window.usedPercent)}%
+                </strong>
+                {showUsed
+                  ? gt({ context: "consumed usage" })`Used`
+                  : gt({ context: "remaining usage" })`Left`}
+              </span>
+            );
+          })}
+      </summary>
       <div className="flex items-center gap-1 px-4 pt-3">
         <Link
           to="/usage"
@@ -77,7 +109,7 @@ export function SubscriptionUsage({ project, threads }: Pick<Props, "project" | 
           <T>Usage unavailable</T>
         </p>
       </div>
-    </section>
+    </details>
   );
 }
 

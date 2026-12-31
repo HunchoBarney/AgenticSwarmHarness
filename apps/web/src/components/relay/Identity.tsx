@@ -86,6 +86,8 @@ export function useRelayLabels() {
     working: gt`Working`,
     completed: gt`Completed`,
     failed: gt`Failed`,
+    blocked: gt`Blocked`,
+    never_started: gt`Never started`,
     limited: gt`Limited`,
     stopped: gt`Stopped`,
     offline: gt`Offline`,

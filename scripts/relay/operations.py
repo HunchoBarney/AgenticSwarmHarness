@@ -10,6 +10,8 @@ import uuid
 def init(db):
     db.executescript("""
         CREATE TABLE IF NOT EXISTS traced(thread TEXT, run TEXT, item TEXT, PRIMARY KEY(thread,run,item));
+        CREATE TABLE IF NOT EXISTS live_traces(thread TEXT, run TEXT, item TEXT, status TEXT,
+            PRIMARY KEY(thread,run,item));
         CREATE TABLE IF NOT EXISTS launches(batch TEXT PRIMARY KEY, job TEXT, ids TEXT, payload TEXT);
         CREATE TABLE IF NOT EXISTS ledger(seq INTEGER PRIMARY KEY, data TEXT NOT NULL, digest TEXT NOT NULL);
         CREATE TABLE IF NOT EXISTS transfers(id TEXT PRIMARY KEY, post TEXT, sender TEXT,
@@ -19,7 +21,28 @@ def init(db):
         CREATE TABLE IF NOT EXISTS source_roots(post TEXT, member TEXT, roots TEXT, PRIMARY KEY(post,member));
         CREATE TABLE IF NOT EXISTS machines(post TEXT, member TEXT, provider TEXT, sandbox TEXT,
             PRIMARY KEY(post,member));
+        CREATE TABLE IF NOT EXISTS board_reads(post TEXT, member TEXT, root TEXT, thread TEXT, attempt TEXT,
+            message TEXT, active INTEGER, read_at TEXT, error TEXT, PRIMARY KEY(post,member));
+        CREATE INDEX IF NOT EXISTS pending_read ON board_reads(member,active,root);
     """)
+
+
+def new_trace(db, thread, evidence):
+    # Keep the original three-column receipt usable by Previous build.
+    # A live observation must never consume or overwrite the final result.
+    key = thread, evidence["run"], evidence["item"]
+    status = evidence.get("status")
+    if status in ("idle", "pending", "running", "waiting"):
+        return db.execute("""
+            INSERT INTO live_traces SELECT ?,?,?,?
+            WHERE NOT EXISTS (SELECT 1 FROM traced WHERE thread=? AND run=? AND item=?)
+            ON CONFLICT(thread,run,item) DO UPDATE SET status=excluded.status
+            WHERE live_traces.status IS NOT excluded.status
+        """, (*key, status, *key)).rowcount
+    if db.execute("INSERT OR IGNORE INTO traced(thread,run,item) VALUES (?,?,?)", key).rowcount:
+        db.execute("DELETE FROM live_traces WHERE thread=? AND run=? AND item=?", key)
+        return True
+    return False
 
 
 def digest(data):
@@ -52,25 +75,34 @@ def record(db, actor, action, root="", thread="", detail="", evidence=None):
         raise
 
 
-def audit(db, after=0, limit=120):
-    # Verify every link, even if the caller only wants the latest page.
-    rows = []
-    head = ""
-    valid = True
-    count = 0
-    for seq, data, sha in db.execute("SELECT seq,data,digest FROM ledger ORDER BY seq"):
+def audit(db, after=0, limit=120, cache=None):
+    # Host writes are append-only. A different writer (including a CLI) or a
+    # restart invalidates the verified prefix. Fetch the requested page separately.
+    version = db.execute("PRAGMA data_version").fetchone()[0]
+    count, head, valid = (cache or {}).get(version, (0, "", True))
+    for seq, data, sha in db.execute(
+        "SELECT seq,data,digest FROM ledger WHERE seq>? ORDER BY seq", (count,)
+    ):
         count += 1
         try:
-            e = json.loads(data)
-            valid = valid and seq == count and digest(data) == sha and e["previous"] == head
+            valid = valid and seq == count and digest(data) == sha and json.loads(data)["previous"] == head
         except (ValueError, TypeError, KeyError):
             valid = False
-            continue
         head = sha
-        if after < seq <= after + limit or after < 0:
-            rows.append(dict(e, seq=seq, digest=sha))
-            if len(rows) > limit:
-                rows.pop(0)
+    if cache is not None:
+        cache.clear()
+        cache[version] = (count, head, valid)
+    limit = max(1, min(limit, 500))
+    start = max(0, count - limit) if after < 0 else after
+    rows = []
+    for seq, data, sha in db.execute(
+        "SELECT seq,data,digest FROM ledger WHERE seq>? AND seq<=? ORDER BY seq LIMIT ?",
+        (start, count, limit),
+    ):
+        try:
+            rows.append(dict(json.loads(data), seq=seq, digest=sha))
+        except (ValueError, TypeError, KeyError):
+            valid = False
     return dict(valid=valid, count=count, head=head, entries=rows)
 
 
@@ -90,6 +122,17 @@ def prepare(db, req, task):
             ),
         )
     for w in workers:
+        if payload:
+            mode = payload.get("checkout", {}).get("runtimeMode")
+            if mode:
+                w.setdefault("requestedMode", mode)
+            if payload.get("requireRead"):
+                db.execute(
+                    """INSERT INTO board_reads(post,member,root,thread,attempt,message,active)
+                       VALUES (?,?,?,?,?,?,?)""",
+                    (task["id"], w["name"].lower(), task["root"], w["threadId"], task["key"], w["messageId"],
+                     int(w.get("state") != "queued")),
+                )
         machine = w.get("machine")
         if machine:
             from runner import validate
@@ -113,7 +156,10 @@ def prepare(db, req, task):
             w.get("model", ""),
             dict(
                 post=task["id"],
+                attempt=task["key"],
                 message=w["messageId"],
+                requestedMode=w.get("requestedMode"),
+                provider=w.get("provider"),
                 machine=machine,
                 base=task.get("baseBranch"),
                 repositories=task.get("repositories"),
@@ -136,18 +182,18 @@ def queued(room, exclude, slots, agents):
         )
         if not waiting:
             room.db.execute("DELETE FROM launches WHERE batch=?", (batch,))
-        elif any(w["messageId"] not in exclude for w in waiting):
-            # Images can be large. Wait for a free slot and a plan before crossing the WebKit pipe.
-            captain = next((w for w in task["workers"] if w["name"] == task.get("lead")), None)
-            no_plan = (
-                captain
-                and captain not in waiting
-                and captain.get("state") in ("running", "starting", "steered")
-                and not room.db.execute(
-                    "SELECT 1 FROM teams WHERE post=? AND plan IS NOT NULL", (task["id"],)
-                ).fetchone()
-            )
-            if (no_plan or slots <= 0) and all(w["name"] in agents for w in waiting):
+        else:
+            # Never let a paused member or an unavailable lead hide another
+            # runnable batch. Keep the original envelope for a later resume.
+            needs_plan = task.get("lead") and not room.plan(task)
+            ready = [
+                w for w in waiting
+                if w["messageId"] not in exclude and w["name"] in agents
+                and (not needs_plan or w["name"] == task["lead"])
+            ]
+            if not ready or slots <= 0:
+                if not any(w["messageId"] not in exclude and w["name"] in agents for w in waiting):
+                    continue
                 blocked = True
                 continue
             payload = room.db.execute("SELECT payload FROM launches WHERE batch=?", (batch,)).fetchone()[0]
@@ -156,7 +202,7 @@ def queued(room, exclude, slots, agents):
                 root=task["root"],
                 id=task["id"],
                 folder=room.folder.name,
-                workers=[w for w in waiting if w["messageId"] not in exclude],
+                workers=ready,
                 launch=json.loads(payload),
             )
     return "waiting" if blocked else None
@@ -182,7 +228,8 @@ def submit(db, member, post, action, args):
         allowed = db.execute(
             "SELECT roots FROM source_roots WHERE post=? AND member=?", (post, member)
         ).fetchone()
-        return execute(db, member, root, thread, machine, args[0], json.loads(allowed[0]) if allowed else [])
+        return execute(db, member, root, thread, machine, args[0],
+                       json.loads(allowed[0]) if allowed else [], post)
     uid = str(uuid.uuid4())
     with db:
         if action == "share":
@@ -286,6 +333,7 @@ def insights(selected):
         for data, sha in room.db.execute("SELECT data,digest FROM ledger ORDER BY seq DESC LIMIT 240"):
             event = json.loads(data)
             if event["action"] not in (
+                "blocked",
                 "failed",
                 "completed",
                 "file_change",

@@ -1,3 +1,4 @@
+import { assignmentLive, assignmentState, needsRepair } from "./relayMap.ts";
 import type { TurnTokenUsage } from "@t3tools/contracts/providerRuntime";
 import type { MessageId, ThreadId } from "@t3tools/contracts/baseSchemas";
 import type { StartThreadTurnInput } from "./operations/commands.ts";
@@ -155,6 +156,7 @@ export function boardRecipients(
   preferred?: string,
   returning: readonly string[] = [],
   roomHandle?: string,
+  cursor = 0,
 ) {
   if (
     unknownAddress(
@@ -166,7 +168,9 @@ export function boardRecipients(
   const named = relayMentions(text, agents);
   if (named.length) return named;
   const available = new Set(agents.map((a) => a.name));
-  const order = new Set([...returning, ...available]);
+  const offset = cursor % Math.max(available.size, 1);
+  const names = [...available];
+  const order = new Set([...returning, ...names.slice(offset), ...names.slice(0, offset)]);
   if (
     preferred &&
     available.has(preferred) &&
@@ -229,7 +233,9 @@ export function scaleRoster(
   }
   const taken = new Set([...profiles.map((p) => p.name), ...reserved].map((n) => n.toLowerCase()));
   for (let i = 0; missing > 0; i++) {
-    const name = extraNames[i] ?? "Agent" + (i + 9);
+    const first = extraNames[i % extraNames.length]!;
+    const suffix = Math.floor(i / extraNames.length);
+    const name = suffix ? first + suffix : first;
     if (taken.has(name.toLowerCase())) continue;
     profiles.push({ name, instructions: "", paused: false, retired: false });
     missing--;
@@ -814,14 +820,19 @@ type BoardWorker = {
   readonly threadId: ThreadId;
   readonly messageId: MessageId;
   readonly state?: string | undefined;
+  readonly reason?: string | undefined;
 };
 type BoardTask = {
   readonly root: string;
   readonly key: string;
   readonly lead?: string | undefined;
   readonly workers: readonly BoardWorker[];
+  readonly missingPlan?: boolean | undefined;
+  readonly space?: string | undefined;
 };
 export type SwarmStatus =
+  | "blocked"
+  | "never_started"
   | "working"
   | "waiting"
   | "needs-you"
@@ -845,7 +856,14 @@ function jobStatus(
 ): SwarmStatus {
   const status = thread && feedStatus(thread);
   if (status === "needs-you") return status;
-  if (worker?.state === "failed") return "failed";
+  if (worker?.state === "blocked" || worker?.state === "never_started") return worker.state;
+  if (
+    worker?.state === "failed" ||
+    worker?.state === "interrupted" ||
+    worker?.state === "rolled_back" ||
+    worker?.state === "cancelled"
+  )
+    return "failed";
   if (worker?.state === "stopping" || worker?.state === "starting" || worker?.state === "queued")
     return "waiting";
   if (!thread) return worker?.state === "running" ? "working" : "idle";
@@ -874,10 +892,23 @@ export function swarmOverview<A extends RelayAgent & { readonly paused: boolean 
 ) {
   const assignments = new Map<ThreadId, { worker: BoardWorker; root: string }>();
   const leads = new Map<string, string>();
+  const latest = new Map(
+    tasks.filter((t) => t.key.startsWith("issue-")).map((t) => [t.root, t.key]),
+  );
   for (const task of tasks) {
+    // A repair has its own provider turns. Prior attempts stay in goal history.
+    if (
+      latest.has(task.root) &&
+      latest.get(task.root) !== task.key &&
+      !task.workers.some(assignmentLive)
+    )
+      continue;
     if (task.lead && !task.key.startsWith("peer-")) leads.set(task.root, task.lead);
     for (const worker of task.workers)
-      assignments.set(worker.threadId, { worker, root: task.root });
+      assignments.set(worker.threadId, {
+        worker: task.missingPlan ? { ...worker, state: assignmentState(task, worker) } : worker,
+        root: task.root,
+      });
   }
   const byName = new Map<string, SwarmJob[]>();
   const byRoot = new Map<string, SwarmJob[]>();
@@ -903,7 +934,20 @@ export function swarmOverview<A extends RelayAgent & { readonly paused: boolean 
   }
   // Dispatches may be visible before T3 creates their thread, or fail before it exists.
   for (const [id, { worker }] of assignments) {
-    if (["queued", "starting", "running", "stopping", "failed"].includes(worker.state ?? ""))
+    if (
+      [
+        "queued",
+        "starting",
+        "running",
+        "stopping",
+        "failed",
+        "blocked",
+        "never_started",
+        "interrupted",
+        "cancelled",
+        "rolled_back",
+      ].includes(worker.state ?? "")
+    )
       add(id, worker.name);
   }
   const members = roster.map((agent) => {
@@ -912,7 +956,8 @@ export function swarmOverview<A extends RelayAgent & { readonly paused: boolean 
       jobs.find((j) => j.status === "needs-you") ??
       jobs.find((j) => j.status === "working") ??
       jobs.find((j) => j.status === "waiting");
-    const primary = live ?? jobs[0];
+    const primary =
+      live ?? jobs.find((j) => j.status === "blocked" || j.status === "never_started") ?? jobs[0];
     const status: SwarmStatus = !live && agent.paused ? "paused" : (primary?.status ?? "idle");
     return { agent, primary, status, jobs };
   });
@@ -926,6 +971,8 @@ export function swarmOverview<A extends RelayAgent & { readonly paused: boolean 
         j.status === "working" ||
         j.status === "waiting" ||
         j.status === "needs-you" ||
+        j.status === "blocked" ||
+        j.status === "failed" ||
         j.status === "limited" ||
         j.status === "offline",
     ),
@@ -1037,3 +1084,63 @@ export function relayTrace(data: OrchestrationV2ThreadProjection, runId: string)
       },
     }));
 }
+
+type Mode = RelayCheckout["runtimeMode"];
+export function launchMode(kind: string, ticketMode?: Mode, roomMode?: Mode): Mode {
+  return kind === "dream" ? "approval-required" : (ticketMode ?? roomMode ?? "approval-required");
+}
+
+type IssueStatus = { status: string; goalId?: string | undefined };
+type ScheduledIssue = IssueStatus & {
+  id: string;
+  kind: string;
+  priority: boolean;
+  space: string;
+  retry?: number | undefined;
+  after?: string | undefined;
+};
+export function issueKey(t: Pick<ScheduledIssue, "id" | "retry">) {
+  return "issue-" + t.id + "-" + (t.retry ?? 0);
+}
+export function goalProgress(tickets: readonly IssueStatus[], goalId?: string) {
+  const linked = tickets.filter((t) => t.goalId === goalId);
+  const count = linked.filter((t) => t.status === "done").length;
+  return {
+    count,
+    total: linked.length,
+    percent: linked.length ? Math.round((100 * count) / linked.length) : 0,
+  };
+}
+export function eligibleIssues<T extends ScheduledIssue>(
+  tickets: readonly T[],
+  tasks: readonly BoardTask[],
+  continuous: boolean,
+  paused: readonly string[],
+) {
+  const byKey = new Map(tasks.map((t) => [t.key, t]));
+  const accepted = new Set(tickets.filter((t) => t.status === "done").map((t) => t.id));
+  const held = new Set(paused);
+  for (const t of tickets) {
+    if (t.kind !== "setup" || t.status === "done") continue;
+    const run = byKey.get(issueKey(t));
+    if (t.status === "blocked" || (run && needsRepair(run))) held.add(t.space);
+  }
+  for (const task of tasks) if (task.workers.some(assignmentLive)) held.add(task.space ?? "");
+  return tickets
+    .filter(
+      (t) =>
+        !paused.includes(t.space) &&
+        (t.status === "ready" || (continuous && t.status === "backlog")) &&
+        (!t.after || accepted.has(t.after)) &&
+        (!held.has(t.space) ||
+          (t.kind === "setup" &&
+            t.status === "ready" &&
+            !tasks.some((j) => (j.space ?? "") === t.space && j.workers.some(assignmentLive)))),
+    )
+    .sort(
+      (a, b) =>
+        Number(b.status === "ready") - Number(a.status === "ready") ||
+        Number(b.priority) - Number(a.priority),
+    );
+}
+export * from "./relayMap.ts";

@@ -1,27 +1,107 @@
-// Loaded after SwarmChat's pinned helpers and MapView in an isolated frame.
-// Relay owns the inspector, the clock and the single channel to the window.
+// Only the People view uses the isolated upstream canvas. Messages and Work
+// are keyboard-navigable diagrams in Relay, outside this frame.
 /* global S, MAP, MapView, RANK */
 globalThis.replay = { on: false };
 const theme = () => document.documentElement.dataset.theme;
 globalThis.INK = null;
 let port;
 let view;
-let roster;
-let previous = new Set();
 let signature;
-let roots;
+let counts;
+let membership;
 
-// Keep upstream drawing, physics, picking, lens, legend and keyboard controls.
-// The selected conversation opens in Relay instead of SwarmChat's standalone router.
 class RelayMap extends MapView {
+  constructor(main) {
+    super(main);
+    this.resize.disconnect();
+    this.resize = new ResizeObserver(() => {
+      this.size();
+      if (this.selected !== null) this.revealSelection();
+      else if (MAP.mode === "ring") this.fit();
+      this.draw();
+    });
+    this.resize.observe(this.canvas);
+  }
+
+  revealSelection() {
+    const node = this.nodes[this.selected];
+    const { x, y, k } = this.view;
+    if (
+      Math.abs(node.x - x) * k > this.canvas.w / 2 - 44 ||
+      Math.abs(node.y - y) * k > this.canvas.h / 2 - 44
+    ) {
+      this.view.x = node.x;
+      this.view.y = node.y;
+    }
+  }
+
   onRoute() {
-    this.selected = this.index.get("u:" + S.route.person) ?? null;
+    const index = this.index.get("u:" + S.route.person) ?? null;
+    const changed = index !== this.selected;
+    this.selected = index;
+    if (changed && index !== null) this.revealSelection();
     this.kick();
+  }
+
+  colors() {
+    super.colors();
+    this.legend.querySelector(".shapes")?.remove();
+    this.legend.querySelector(".hint").textContent = membership;
+    this.main.querySelector('[data-mode="web"]').title = membership;
+    this.main.querySelector('[data-mode="ring"]').title = membership;
+  }
+
+  showCard() {
+    super.showCard();
+    const description = this.card.querySelector(".cs");
+    if (description) description.textContent = membership;
+  }
+
+  build(fresh) {
+    // The stock ring refits every time fields or membership change. Preserve
+    // the camera, rotating the new ring about the selected member's old angle.
+    const camera = this.view;
+    const prev = this.nodes?.[this.selected];
+    super.build(fresh);
+    if (fresh || !camera) return;
+    this.view = camera;
+    const next = prev && this.nodes[this.index.get(prev.key)];
+    if (MAP.mode === "ring" && next) {
+      const angle = prev.ang - next.ang;
+      for (const n of this.nodes) {
+        const { x, y } = n;
+        n.x = x * Math.cos(angle) - y * Math.sin(angle);
+        n.y = y * Math.cos(angle) + x * Math.sin(angle);
+        if (n.kind === "agent") n.ang += angle;
+      }
+      for (const arc of this.arcs) {
+        arc.a0 += angle;
+        arc.a1 += angle;
+      }
+    }
+    this.selected = next ? this.index.get(next.key) : null;
+  }
+
+  layout(fresh) {
+    const pin = !fresh && this.nodes.find((n) => n.user === S.route.person);
+    const anchor = pin && MAP.pos.get(pin.key);
+    super.layout(fresh);
+    if (!this.worker) return;
+    const updatePositions = this.worker.onmessage;
+    const reduceMotion = matchMedia("(prefers-reduced-motion: reduce)").matches;
+    this.worker.onmessage = (event) => {
+      if (reduceMotion && !event.data.done) return;
+      if (anchor) {
+        const index = this.index.get(pin.key);
+        event.data.x[index] = anchor.x;
+        event.data.y[index] = anchor.y;
+      }
+      updatePositions(event);
+    };
   }
 
   draw() {
     super.draw();
-    // Require a real draw, including a result from the layout worker on Web.
     if (!this.ready && this.canvas.w && (MAP.mode === "ring" || this.moved)) {
       this.ready = true;
       port.postMessage({ kind: "ready", mode: MAP.mode, count: S.users.size });
@@ -29,89 +109,50 @@ class RelayMap extends MapView {
   }
 }
 
-globalThis.go = ({ person, chat }) => {
-  port.postMessage(chat ? { kind: "topic", root: roots.get(chat) } : { kind: "select", person });
-};
+globalThis.go = ({ person }) => port.postMessage({ kind: "select", person });
 
-// Public replies and @mentions occur in #home. Only true agent DMs get direct
-// edges. The frame receives IDs, participant names, fields and counts, no text.
-function update({ people, events, appearance, focus, playback }) {
+function update({ people, appearance, focus, label }) {
+  membership = label;
   const themeChanged = theme() !== appearance;
   if (themeChanged) {
     document.documentElement.dataset.theme = appearance;
     globalThis.INK = null;
   }
-  const ids = JSON.stringify(people.map((p) => p.id));
-  const fields = JSON.stringify(people);
-  const changes = [];
   S.route = { person: focus };
-  S.users = new Map(people.map((p) => [p.id, p]));
-  S.sent = new Map();
-  const home = {
-    id: "home",
-    name: "home",
-    kind: "channel",
-    messages: 0,
-    sent: Object.create(null),
-    members: [...S.users.keys()],
-  };
-  const chats = new Map([[home.id, home]]);
-  const now = new Set();
-  roots = new Map();
-  for (const { id, from, to, kind, root } of events) {
-    if (kind === "mention" || !S.users.has(from)) continue;
-    let chat = home;
-    if (kind === "dm") {
-      if (from === to || !S.users.has(to)) continue;
-      const members = [from, to].sort();
-      const key = members.join("/");
-      chat = chats.get(key) || {
-        id: key,
-        members,
-        kind: "direct",
-        messages: 0,
-        sent: Object.create(null),
-      };
-      chats.set(key, chat);
-      roots.set(key, root);
-    }
-    chat.messages++;
-    chat.sent[from] = (chat.sent[from] || 0) + 1;
-    S.sent.set(from, (S.sent.get(from) || 0) + 1);
-    now.add(id);
-    if (!previous.has(id)) changes.push({ kind: "message", chat: chat.id, from });
-  }
-  const rewired = chats.size !== S.chats.size || [...chats.keys()].some((id) => !S.chats.has(id));
-  S.chats = chats;
-  const changed = ids !== roster;
-  if (changed) {
-    view?.destroy();
+  const fields = JSON.stringify([people.map(({ id, fields }) => [id, fields]), label]);
+  const totals = people.map((p) => p.sent).join(",");
+  S.sent = new Map(people.map((p) => [p.id, p.sent]));
+  if (fields !== signature) {
     RANK = null;
-    MAP.mode = MAP.view = null;
-    MAP.pos.clear();
-    view = new RelayMap(document.getElementById("main"));
-  } else {
-    if (rewired || fields !== signature) {
+    S.users = new Map(people.map((p) => [p.id, p]));
+    const roster = {
+      id: "members",
+      name: label,
+      kind: "channel",
+      messages: 0,
+      sent: Object.create(null),
+      members: [...S.users.keys()],
+    };
+    S.chats = new Map([[roster.id, roster]]);
+    if (!view) view = new RelayMap(document.getElementById("main"));
+    else {
       view.hover = view.hoverEdge = null;
       view.card.hidden = true;
       view.build(false);
-    } else if (themeChanged) view.onTheme();
-    view.onRoute();
-    if (playback === view.playback && changes.length <= 8) {
-      view.onEvents({ lines: changes });
-    } else {
-      view.pulses = [];
-      view.lit.clear();
-      view.weigh();
     }
+    signature = fields;
+  } else {
+    if (themeChanged) view.onTheme();
+    if (totals !== counts) view.weigh();
   }
-  view.playback = playback;
-  previous = now;
-  roster = ids;
-  signature = fields;
+  counts = totals;
+  view.onRoute();
 }
 
-window.addEventListener("keydown", (event) => view?.onKey(event));
+window.addEventListener("keydown", (event) => {
+  if (event.key === "Escape") port?.postMessage({ kind: "select", person: null });
+  else view?.onKey(event);
+});
 window.addEventListener("message", (event) => {
   if (event.source !== parent || port || !event.ports[0]) return;
   port = event.ports[0];

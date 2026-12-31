@@ -26,6 +26,7 @@ import {
   UserRound,
 } from "lucide-react";
 import {
+  assignmentLive,
   activityTime,
   swarmOverview,
   type SwarmStatus,
@@ -69,6 +70,7 @@ import { Post } from "./Post";
 import type { ThreadId } from "@t3tools/contracts/baseSchemas";
 import { RelayMessages } from "../chat/relayMessages";
 import { RelayThread } from "./RelayThread";
+import { useOperations, ticketKey } from "./operations";
 import { hasBoard, useBoard } from "./Swarm";
 import { BoardFeed, StopSwarm } from "./BoardFeed";
 import { ProjectMenu, ProjectSettings } from "./Projects";
@@ -114,6 +116,11 @@ export function RelayHome() {
   const repo = current ? projectKey(current) : "";
   const [space, chooseSpace] = useLocalStorage("relay.active-swarm.v1." + repo, "", Schema.String);
   const team = useTeam(repo, space);
+  const [operations] = useOperations(repo);
+  const accepted = new Set([
+    ...operations.accepted,
+    ...operations.tickets.filter((t) => t.status === "done").map(ticketKey),
+  ]);
   const [manage, settings] = useState("");
   const [editor, edit] = useState<{ repo: string; room: SwarmRoom | null } | null>(null);
 
@@ -122,10 +129,12 @@ export function RelayHome() {
   const [view, setView] = useState<View>("Home");
   const [agentName, setAgentName] = useState("");
   const [query, setQuery] = useState("");
+  const [goalRoot, seek] = useState("");
   const [focus, setFocus] = useState<{
     repo: string;
     title: string;
     include: string;
+    message?: string | undefined;
     status?: SwarmStatus;
   } | null>(null);
   const focused = focus?.repo === repo && view === "Home" ? focus : null;
@@ -141,12 +150,18 @@ export function RelayHome() {
     repo,
     query.trim(),
     limit,
-    view === "Bookmarks" ? topics.join(",") : (focused?.include ?? ""),
+    view === "Bookmarks"
+      ? topics.join(",")
+      : view === "Goals"
+        ? goalRoot
+        : (focused?.include ?? ""),
     view === "needs-you",
     view === "Agents" && !agentName,
   );
-  const filterRoom = (view === "Home" && !!space) || view === "Agents";
-  const same = (item: { space?: string | undefined }) => (item.space ?? "") === space;
+  const topic = focused && !focused.status ? focused.include : "";
+  const filterRoom = (view === "Home" && (!!space || !!topic)) || view === "Agents";
+  const same = (item: { space?: string | undefined; root?: string }) =>
+    topic ? item.root === topic : (item.space ?? "") === space;
   const board = filterRoom
     ? {
         ...source,
@@ -218,19 +233,29 @@ export function RelayHome() {
         (t.latestRun || t.visibleItemCount || t.hasPendingUserInput || t.hasPendingApprovals),
     )
     .sort((a, b) => Date.parse(activityTime(b)) - Date.parse(activityTime(a)));
-  const combined = view === "Home" && !space;
+  const combined = view === "Home" && !space && !topic;
+  const activeNames = new Set(
+    board.data.tasks.flatMap((t) => t.workers.filter(assignmentLive).map((w) => w.name)),
+  );
+  const participants = new Set(board.data.tasks.flatMap((t) => t.workers.map((w) => w.name)));
   const roster = (combined ? team.allMembers : team.roster).filter(
-    (member) => !member.retired || member.name === agentName,
+    (member) =>
+      (!topic || participants.has(member.name)) &&
+      (!member.retired || member.name === agentName || activeNames.has(member.name)),
   );
   const names = new Set(roster.map((m) => m.name));
   const localThreads = threads.filter((t) => {
     const agent = agentOf(t);
+    if (topic)
+      return board.data.tasks.some((task) => task.workers.some((w) => w.threadId === t.id));
     return !agent || names.has(agent.name);
   });
   const swarm = swarmOverview(
     roster,
     localThreads,
-    combined ? source.data.tasks : source.data.tasks.filter(same),
+    (combined ? source.data.tasks : source.data.tasks.filter(same)).map((t) =>
+      accepted.has(t.key) && !t.workers.some(assignmentLive) ? { ...t, workers: [] } : t,
+    ),
     agentOf,
   );
   const matches = focused?.status
@@ -288,6 +313,7 @@ export function RelayHome() {
     if ((next === "Agents" && !name) || next === "Goals") closePanel();
     if ((view === "Agents" || view === "Goals") && next === "Home" && !activeDesk?.visible)
       setDesk(null);
+    seek("");
     setView(next);
     setFocus(null);
     setAgentName(name);
@@ -296,6 +322,29 @@ export function RelayHome() {
     setChat(null);
     setLimit(20);
     scroller.current?.scrollTo(0, 0);
+  }
+  function inspectAgent(name: string) {
+    chooseSpace(team.rooms.find((r) => r.profiles.some((p) => p.name === name))?.id ?? space);
+    show("Agents", name);
+  }
+  function openGoal(root: string) {
+    show("Goals");
+    seek(root);
+  }
+  function openTopic(root?: string, message?: string) {
+    show("Home");
+    if (!root) return;
+    const task = source.data.tasks.find((t) => t.root === root);
+    const room = task?.space ?? source.data.messages.find((m) => m.root === root)?.space ?? space;
+    chooseSpace(room);
+    const name = team.rooms.find((r) => r.id === room)?.name;
+    setFocus({
+      repo,
+      title:
+        (room ? name : gt`General`) + " · " + (task?.title?.split("\n")[0] ?? gt`Conversation`),
+      include: root,
+      message,
+    });
   }
   function switchRoom(id: string) {
     chooseSpace(id);
@@ -484,7 +533,7 @@ export function RelayHome() {
                       project={current}
                       threads={threads}
                       data={board.data}
-                      {...(filterRoom ? { space } : {})}
+                      {...(topic ? { root: topic } : filterRoom ? { space } : {})}
                     />
                   )}
                   {view === "Messages" && !chatting && (
@@ -631,7 +680,7 @@ export function RelayHome() {
                         : styles["timeline-inner"]
                     }
                   >
-                    <div hidden={!home}>
+                    <div hidden={!home || !!focused}>
                       <NewTask
                         inline
                         key={repo + ":" + space}
@@ -660,6 +709,24 @@ export function RelayHome() {
                         apps={() => showApps(true)}
                       />
                     )}
+                    {view === "Agents" && current && (
+                      <AgentDirectory
+                        key={"agents:" + repo + ":" + space}
+                        space={space}
+                        repo={repo}
+                        project={current}
+                        board={board.data}
+                        boardError={board.error}
+                        more={() => setLimit(limit + 20)}
+                        show={reveal}
+                        home={openTopic}
+                        goal={openGoal}
+                        swarm={swarm}
+                        profileName={agentName}
+                        mention={setComposer}
+                        view={(name) => show("Agents", name)}
+                      />
+                    )}
                     {(home ||
                       view === "Bookmarks" ||
                       view === "needs-you" ||
@@ -680,7 +747,9 @@ export function RelayHome() {
                               prev.includes(key) ? prev.filter((id) => id !== key) : [...prev, key],
                             )
                           }
-                          changes={(id) => reveal({ tab: "changes", thread: id })}
+                          goal={openGoal}
+                          inspect={inspectAgent}
+                          highlight={focused?.message}
                           project={current}
                           data={board.data}
                           error={board.error}
@@ -697,31 +766,10 @@ export function RelayHome() {
                         board={source.data}
                         error={source.error}
                         open={(id) => reveal({ tab: "thread", thread: id })}
-                        home={(root) => {
-                          chooseSpace("");
-                          show("Home");
-                          setFocus({ repo, title: gt`Conversation`, include: root });
-                        }}
-                      />
-                    )}
-                    {view === "Agents" && current && (
-                      <AgentDirectory
-                        key={"agents:" + repo + ":" + space}
-                        space={space}
-                        repo={repo}
-                        project={current}
-                        board={board.data}
-                        boardError={board.error}
-                        more={() => setLimit(limit + 20)}
-                        show={reveal}
-                        home={(root) => {
-                          show("Home");
-                          if (root) setFocus({ repo, title: gt`Conversation`, include: root });
-                        }}
-                        swarm={swarm}
-                        profileName={agentName}
-                        mention={setComposer}
-                        view={(name) => show("Agents", name)}
+                        home={openTopic}
+                        initialRoot={goalRoot || undefined}
+                        inspect={inspectAgent}
+                        changes={(id) => reveal({ tab: "changes", thread: id })}
                       />
                     )}
                     {(((home && board.data.messages.some((m) => !roots || roots.has(m.root))) ||
@@ -822,15 +870,14 @@ export function RelayHome() {
                     mentions={alerts.length}
                     notifications={() => show("needs-you")}
                     mention={setComposer}
-                    profile={(name) => {
-                      chooseSpace(
-                        team.rooms.find((r) => r.profiles.some((p) => p.name === name))?.id ??
-                          space,
-                      );
-                      show("Agents", name);
-                    }}
+                    profile={inspectAgent}
+                    goal={openGoal}
                     update={team.update}
                     focus={(title, include, status) => {
+                      if (!status && include) {
+                        openTopic(include);
+                        return;
+                      }
                       show("Home");
                       if (!status || status !== focused?.status)
                         setFocus({ repo, title, include, ...(status ? { status } : {}) });

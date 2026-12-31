@@ -1,3 +1,4 @@
+import { isRuntimeModeAbove } from "@t3tools/contracts/providerPolicy";
 import { useState } from "react";
 import { T, useGT } from "gt-react";
 import {
@@ -38,6 +39,16 @@ import {
 import { toastManager } from "../ui/toast";
 import { useComposerTools } from "./ComposerTools";
 import { Activity, Compute } from "./Activity";
+import {
+  assignmentLive,
+  assignmentState,
+  boardRecipients,
+  goalProgress,
+  launchMode,
+  needsRepair,
+} from "@t3tools/client-runtime/relay-feed";
+import { useRunLabels } from "./RunLabels";
+import { GoalDetail } from "./GoalDetail";
 import { activeTask, template } from "./GoalRunner";
 import { Avatar } from "./Identity";
 import { projectKey } from "./project";
@@ -60,9 +71,12 @@ type Props = {
   board: Snapshot;
   error: boolean;
   home: (root: string) => void;
+  initialRoot?: string | undefined;
+  inspect: (name: string) => void;
+  changes: (id: ThreadId) => void;
   open: (id: ThreadId) => void;
 };
-export function Goals({ project, board, error, home, open }: Props) {
+export function Goals({ project, board, error, home, open, initialRoot, inspect, changes }: Props) {
   const gt = useGT();
   const repo = projectKey(project);
   const [ops, save] = useOperations(repo);
@@ -70,14 +84,38 @@ export function Goals({ project, board, error, home, open }: Props) {
   const [visible, expand] = useState(30);
   const [tab, show] = useState(0);
   const [draft, edit] = useState<Ticket>();
+  const [detail, see] = useState(initialRoot);
+  const [summary, summarize] = useState(false);
+  const [workerId, pickWorker] = useState("");
+  const [confirm, ask] = useState<Card>();
+  const [evidence, record] = useState("");
+  const labels = useRunLabels();
+  const targetRoom = team.rooms.find((r) => r.id === (draft?.space ?? ops.space));
+  const mode = launchMode(draft?.kind ?? "work", draft?.mode, targetRoom?.mode);
+  const inviteTeam = useTeam(repo, draft?.space ?? ops.space);
+  const invite =
+    draft?.repairNames ??
+    boardRecipients(
+      draft?.kind === "work" ? draft.title : "",
+      inviteTeam.agents,
+      inviteTeam.taskSize,
+      inviteTeam.lead,
+      [],
+      undefined,
+      inviteTeam.cursor,
+    );
   const [target, changeTarget] = useState<string>();
+  const previewModel = ops.selected ?? targetRoom?.model;
   const tools = useComposerTools({
     project,
     choices: {
-      mode: "approval-required",
-      ...(!ops.auto && ops.selected ? { model: ops.selected } : {}),
+      mode,
+      ...(!ops.auto && previewModel ? { model: previewModel } : {}),
     },
-    change: (c) => save((old) => ({ ...old, auto: false, selected: c.model })),
+    change: (c) => {
+      if (draft && c.mode !== mode && c.mode) edit({ ...draft, mode: c.mode });
+      else save((old) => ({ ...old, auto: false, selected: c.model }));
+    },
     prompt: "",
     edit: () => {},
     busy: false,
@@ -94,15 +132,15 @@ export function Goals({ project, board, error, home, open }: Props) {
   const byKey = new Map<string, Task>();
   for (const t of board.tasks) {
     if (t.key.startsWith("peer-")) continue;
-    tasks.set(t.root, t);
+    if (!tasks.has(t.root)) tasks.set(t.root, t);
     byKey.set(t.key, t);
   }
   const active = new Set(board.tasks.filter(activeTask).map((t) => t.root));
   const issued = new Set(ops.tickets.map((t) => "issue-" + t.id));
-  for (const [root, t] of tasks) if (issued.has(t.key.replace(/-\d+$/, ""))) tasks.delete(root);
+  for (const t of board.tasks) if (issued.has(t.key.replace(/-\d+$/, ""))) tasks.delete(t.root);
   const cards: Card[] = ops.tickets.map((ticket) => {
     const first = byKey.get(ticketKey(ticket));
-    const task = first ? (tasks.get(first.root) ?? first) : undefined;
+    const task = first;
     if (first) tasks.delete(first.root);
     const lane =
       task && active.has(task.root)
@@ -143,8 +181,30 @@ export function Goals({ project, board, error, home, open }: Props) {
           (b.task?.at ?? "").localeCompare(a.task?.at ?? ""),
       ),
   }));
-  const count = lanes[3]!.items.length;
-  const percent = cards.length ? Math.round((count * 100) / cards.length) : 0;
+  const { count, total, percent } = goalProgress(ops.tickets, ops.goalId);
+  const selected = detail
+    ? cards.find(
+        (c) => c.id === detail || c.task?.root === detail || c.ticket?.repairRoot === detail,
+      )
+    : undefined;
+  const linked = cards.filter((c) => c.ticket && c.ticket.goalId === ops.goalId);
+  const runningRoots = new Set(
+    board.tasks
+      .filter((t) => t.workers.some((w) => ["running", "steered"].includes(w.state ?? "")))
+      .map((t) => t.root),
+  );
+  const running = linked.filter((c) => c.task && runningRoots.has(c.task.root));
+  const queued = linked.filter((c) => c.lane === 1 && (!c.task || !runningRoots.has(c.task.root)));
+  const held = new Set(
+    cards
+      .filter(
+        (c) =>
+          c.ticket?.kind === "setup" &&
+          c.lane !== 3 &&
+          (c.ticket.status === "blocked" || (c.task && needsRepair(c.task))),
+      )
+      .map((c) => c.space),
+  );
   const auto = ops.auto && tools.available.length > 0;
   function log(choice: string, title: string, space = "", root = "", evidence?: unknown) {
     void request(repo, "decision", { choice, title, space, root, evidence }).catch(() =>
@@ -166,12 +226,18 @@ export function Goals({ project, board, error, home, open }: Props) {
       priority: false,
       kind,
       status: "backlog",
-      space: proposal?.space ?? (kind === "work" ? ops.space : (stewards?.id ?? "new")),
+      space:
+        proposal?.space ?? (kind === "work" || ops.space ? ops.space : (stewards?.id ?? "new")),
       source: proposal?.id,
+      goalId: ops.goalId,
+      goal: ops.goal,
     });
   }
   function commit(ticket: Ticket) {
-    let next = ticket;
+    let next: Ticket = {
+      ...ticket,
+      queuedAt: ticket.status === "ready" ? new Date().toISOString() : undefined,
+    };
     if (ticket.space === "new") {
       const id = randomUUID();
       const taken = new Set([
@@ -186,13 +252,13 @@ export function Goals({ project, board, error, home, open }: Props) {
           name,
           purpose:
             "Improve project reliability. Investigate failures, maintain project instructions, verify changes independently and propose useful skills.",
-          mode: "approval-required",
+          mode: launchMode(ticket.kind, ticket.mode),
           parallel: 4,
           taskSize: 4,
         },
         4,
       );
-      next = { ...ticket, space: id };
+      next = { ...next, space: id };
     }
     const existing = ops.tickets.some((t) => t.id === ticket.id);
     save((old) => ({
@@ -211,11 +277,51 @@ export function Goals({ project, board, error, home, open }: Props) {
     edit(undefined);
     show(0);
   }
-  function review(c: Card, done: boolean) {
+  function repair(c: Card, original?: string) {
+    if (c.task && active.has(c.task.root)) return;
+    const previous = c.ticket ?? {
+      id: randomUUID(),
+      title: c.title.split("\n")[0]!.slice(0, 100),
+      body: original ?? c.title,
+      space: c.space,
+      kind: "work" as const,
+      priority: false,
+    };
+    const names = c.task?.workers
+      .filter((w) => c.task?.missingPlan || needsRepair({ workers: [w] }))
+      .map((w) => w.name)
+      .sort((a, b) => Number(b === c.task?.lead) - Number(a === c.task?.lead));
+    see(undefined);
+    edit({
+      ...previous,
+      retry: (c.ticket?.retry ?? 0) + 1,
+      repairRoot: c.task?.root ?? c.ticket?.repairRoot,
+      repairNames: names?.length ? names : c.ticket?.repairNames,
+      status: "backlog",
+      note: undefined,
+      evidence: undefined,
+    });
+  }
+  async function review(c: Card, done: boolean) {
+    if (done && !evidence.trim()) return;
+    try {
+      await request(repo, "decision", {
+        choice: done ? (c.task && needsRepair(c.task) ? "override" : "accepted") : "reopened",
+        title: c.title,
+        space: c.space,
+        root: c.task?.root ?? "",
+        evidence: { id: c.id, attempt: c.task?.key, reason: done ? evidence.trim() : undefined },
+      });
+    } catch {
+      toastManager.add({ type: "error", title: gt`Could not record this decision.` });
+      return;
+    }
     save((old) => ({
       ...old,
       tickets: old.tickets.map((t) =>
-        t.id === c.ticket?.id ? { ...t, status: done ? "done" : "sent" } : t,
+        t.id === c.ticket?.id
+          ? { ...t, evidence: done ? evidence.trim() : undefined, status: done ? "done" : "sent" }
+          : t,
       ),
       accepted: !c.task
         ? old.accepted
@@ -223,7 +329,8 @@ export function Goals({ project, board, error, home, open }: Props) {
           ? [...old.accepted, c.task.key]
           : old.accepted.filter((k) => k !== c.task?.key),
     }));
-    log(done ? "accepted" : "reopened", c.title, c.space, c.task?.root, { id: c.id });
+    ask(undefined);
+    record("");
   }
   function decide(d: Proposal, use: boolean) {
     save((old) => ({
@@ -309,7 +416,14 @@ export function Goals({ project, board, error, home, open }: Props) {
                   className="flex items-center gap-1"
                   onSubmit={(e) => {
                     e.preventDefault();
-                    save({ ...ops, goal: target.trim() });
+                    const goal = target.trim();
+                    if (goal !== ops.goal)
+                      save({
+                        ...ops,
+                        goal,
+                        goalId: randomUUID(),
+                        tickets: ops.tickets.map((t) => ({ ...t, goal: t.goal ?? ops.goal })),
+                      });
                     changeTarget(undefined);
                     log("goal", target.trim());
                   }}
@@ -329,19 +443,29 @@ export function Goals({ project, board, error, home, open }: Props) {
                   </Button>
                 </form>
               ) : (
-                <button
-                  className="flex max-w-full items-center gap-2 text-start font-medium"
-                  onClick={() => changeTarget(ops.goal)}
-                >
-                  <span className="line-clamp-2 break-words">
+                <div className="flex items-center gap-1">
+                  <button
+                    className="line-clamp-2 break-words text-start font-medium hover:underline"
+                    onClick={() => (ops.goal ? summarize(true) : changeTarget(""))}
+                  >
                     {ops.goal || gt`Set a project goal`}
-                  </span>
-                  <Pencil className="shrink-0 text-muted-foreground" size={13} />
-                </button>
+                  </button>
+                  {ops.goal && (
+                    <Button
+                      size="icon-xs"
+                      variant="ghost"
+                      aria-label={gt`Edit`}
+                      onClick={() => changeTarget(ops.goal)}
+                    >
+                      <Pencil />
+                    </Button>
+                  )}
+                </div>
               )}
               <p className="mt-1 text-xs text-muted-foreground">
-                {gt`${{ count }} of ${{ total: cards.length }} issues done`} ·{" "}
-                {gt`${{ count: active.size }} running`}
+                {gt`${{ count }} of ${{ total }} issues done`} ·{" "}
+                {gt`${{ count: running.length }} running`} ·{" "}
+                {gt`${{ count: queued.length }} queued`}
               </p>
             </div>
             <Button variant="outline" size="sm" onClick={() => create("setup")}>
@@ -415,7 +539,8 @@ export function Goals({ project, board, error, home, open }: Props) {
           {ops.continuous && (
             <p className="pt-2 text-xs text-muted-foreground">
               <T>
-                Running one issue at a time while Relay is open. Dependencies wait for your review.
+                One issue per swarm. A failed setup holds that swarm. Independent swarms can
+                continue.
               </T>
             </p>
           )}
@@ -457,9 +582,7 @@ export function Goals({ project, board, error, home, open }: Props) {
                     const dep = ops.tickets.find(
                       (t) => t.id === ticket?.after && t.status !== "done",
                     );
-                    const failed =
-                      workers.some((w) => w.state === "failed" || w.state === "stopped") ||
-                      ticket?.status === "blocked";
+                    const failed = (task && needsRepair(task)) || ticket?.status === "blocked";
                     const working = workers.filter(
                       (w) => w.state === "running" || w.state === "starting",
                     ).length;
@@ -499,14 +622,27 @@ export function Goals({ project, board, error, home, open }: Props) {
                         <button
                           className="line-clamp-3 text-start font-medium break-words"
                           aria-label={c.title}
-                          onClick={() => (task ? home(task.root) : edit(ticket))}
+                          onClick={() => {
+                            pickWorker("");
+                            see(c.id);
+                          }}
                         >
                           {c.title}
                         </button>
                         {dep && (
                           <p className="truncate text-warning">{gt`Waiting for ${{ title: dep.title }}`}</p>
                         )}
-                        {task?.missingPlan && (
+                        {!task && ticket?.kind !== "setup" && held.has(c.space) && index !== 3 && (
+                          <p className="text-warning">
+                            <T>Waiting for setup</T>
+                          </p>
+                        )}
+                        {room?.paused && index !== 3 && (
+                          <p className="text-warning">
+                            <T>Swarm paused</T>
+                          </p>
+                        )}
+                        {task?.missingPlan && index !== 3 && (
                           <p className="text-warning">
                             <T>
                               The lead finished without posting a plan. Waiting agents did not
@@ -529,7 +665,10 @@ export function Goals({ project, board, error, home, open }: Props) {
                                     aria-label={[w.name, w.state, w.model]
                                       .filter(Boolean)
                                       .join(" · ")}
-                                    onClick={() => open(w.threadId)}
+                                    onClick={() => {
+                                      pickWorker(w.messageId);
+                                      see(c.id);
+                                    }}
                                   >
                                     <Avatar agent={agent} size={21} />
                                   </button>
@@ -538,9 +677,11 @@ export function Goals({ project, board, error, home, open }: Props) {
                             </div>
                             <span className="ms-auto truncate text-muted-foreground">
                               {index === 1
-                                ? gt`${{ working }} / ${{ total: workers.length }} working`
-                                : failed
-                                  ? gt`Interrupted`
+                                ? working
+                                  ? gt`${{ working }} / ${{ total: workers.length }} working`
+                                  : gt`Queued`
+                                : failed && index !== 3
+                                  ? gt`Blocked`
                                   : workers.length === 1
                                     ? gt`1 agent`
                                     : gt`${{ total: workers.length }} agents`}
@@ -560,11 +701,13 @@ export function Goals({ project, board, error, home, open }: Props) {
                                 key={w.threadId}
                                 className={
                                   "h-1 flex-1 rounded-sm " +
-                                  (w.state === "completed"
-                                    ? "bg-success"
+                                  (assignmentState(task, w) === "completed"
+                                    ? "bg-muted-foreground/60"
                                     : w.state === "running" || w.state === "starting"
                                       ? "bg-primary"
-                                      : w.state === "failed" || w.state === "stopped"
+                                      : ["failed", "blocked", "stopped", "interrupted"].includes(
+                                            w.state ?? "",
+                                          )
                                         ? "bg-warning"
                                         : "bg-muted")
                                 }
@@ -584,25 +727,34 @@ export function Goals({ project, board, error, home, open }: Props) {
                               size="xs"
                               disabled={!!dep && index !== 1}
                               onClick={() =>
-                                commit({
-                                  ...ticket,
-                                  retry: (ticket.retry ?? 0) + (task ? 1 : 0),
-                                  note: undefined,
-                                  status: index === 1 ? "backlog" : "ready",
-                                })
+                                failed
+                                  ? repair(c)
+                                  : commit({
+                                      ...ticket,
+                                      retry: (ticket.retry ?? 0) + (task ? 1 : 0),
+                                      note: undefined,
+                                      status: index === 1 ? "backlog" : "ready",
+                                    })
                               }
                             >
                               {index === 1 ? gt`Backlog` : failed ? gt`Retry` : gt`Run`}
                             </Button>
                           )}
                           {index === 2 && task && (
-                            <Button variant="outline" size="xs" onClick={() => review(c, true)}>
+                            <Button
+                              variant="outline"
+                              size="xs"
+                              onClick={() => {
+                                record("");
+                                ask(c);
+                              }}
+                            >
                               <Check />
-                              <T>Mark done</T>
+                              {failed ? gt`Override…` : gt`Mark done`}
                             </Button>
                           )}
                           {index === 3 && (
-                            <Button size="xs" variant="ghost" onClick={() => review(c, false)}>
+                            <Button size="xs" variant="ghost" onClick={() => void review(c, false)}>
                               <RotateCw />
                               <T>Reopen</T>
                             </Button>
@@ -700,6 +852,161 @@ export function Goals({ project, board, error, home, open }: Props) {
         <Activity repo={repo} revision={board.revision} space={ops.space} home={home} open={open} />
       )}
       {tab === 3 && <Compute repo={repo} />}
+      {summary && (
+        <Dialog open onOpenChange={summarize}>
+          <DialogPopup className="sm:max-w-xl">
+            <DialogHeader>
+              <DialogTitle>{ops.goal}</DialogTitle>
+              <div className="flex gap-3 text-xs text-muted-foreground">
+                <span>{gt`${{ count }} of ${{ total }} issues done`}</span>
+                <span>{gt`${{ count: running.length }} running`}</span>
+                <span>{gt`${{ count: queued.length }} queued`}</span>
+              </div>
+            </DialogHeader>
+            <DialogPanel>
+              <div
+                className="mb-4 flex h-1 gap-px overflow-hidden rounded-full bg-muted"
+                aria-hidden
+              >
+                {linked.map((c) => (
+                  <span
+                    key={c.id}
+                    className={
+                      "flex-1 " +
+                      (c.lane === 3
+                        ? "bg-success"
+                        : c.task && needsRepair(c.task)
+                          ? "bg-warning"
+                          : c.lane === 1
+                            ? "bg-primary"
+                            : "bg-muted-foreground/40")
+                    }
+                  />
+                ))}
+              </div>
+              {linked.map((c) => (
+                <button
+                  key={c.id}
+                  className="flex w-full items-center gap-3 border-b py-3 text-start text-sm hover:bg-muted/40"
+                  onClick={() => {
+                    summarize(false);
+                    pickWorker("");
+                    see(c.id);
+                  }}
+                >
+                  <span className="flex-1 truncate">{c.title}</span>
+                  <span className="flex -space-x-1">
+                    {c.task?.workers.slice(0, 4).map((w) => {
+                      const a = team.history.find((p) => p.name === w.name);
+                      return a ? <Avatar key={w.messageId} agent={a} size={20} /> : null;
+                    })}
+                  </span>
+                  <span className="text-xs text-muted-foreground">
+                    {c.lane === 2 &&
+                    ((c.task && needsRepair(c.task)) || c.ticket?.status === "blocked")
+                      ? gt`Blocked`
+                      : lanes[c.lane]?.name}
+                  </span>
+                </button>
+              ))}
+            </DialogPanel>
+            <DialogFooter>
+              <Button variant="ghost" onClick={() => summarize(false)}>
+                <T>Close</T>
+              </Button>
+              <Button
+                onClick={() => {
+                  summarize(false);
+                  create("work");
+                }}
+              >
+                <Plus />
+                <T>New issue</T>
+              </Button>
+            </DialogFooter>
+          </DialogPopup>
+        </Dialog>
+      )}
+      {selected && (
+        <GoalDetail
+          initialWorker={workerId}
+          key={selected.id}
+          project={project}
+          card={selected}
+          all={board}
+          close={() => see(undefined)}
+          open={(id) => {
+            see(undefined);
+            open(id);
+          }}
+          home={home}
+          inspect={inspect}
+          changes={(id) => {
+            see(undefined);
+            changes(id);
+          }}
+          edit={() => {
+            see(undefined);
+            edit(selected.ticket);
+          }}
+          repair={(original) => repair(selected, original)}
+          review={() => {
+            record("");
+            ask(selected);
+          }}
+        />
+      )}
+      <Dialog
+        open={!!confirm}
+        onOpenChange={(v) => {
+          if (!v) ask(undefined);
+        }}
+      >
+        <DialogPopup className="sm:max-w-md">
+          <DialogHeader>
+            <DialogTitle>
+              {confirm?.task && needsRepair(confirm.task)
+                ? gt`Override blocked work`
+                : gt`Verify result`}
+            </DialogTitle>
+          </DialogHeader>
+          <DialogPanel>
+            <div className="space-y-3 text-sm">
+              <strong>{confirm?.title}</strong>
+              <p className="text-muted-foreground">
+                <T>
+                  This decision unlocks dependent issues. Record checks or explain the exception in
+                  Activity.
+                </T>
+              </p>
+              <Textarea
+                aria-label={gt`Evidence`}
+                value={evidence}
+                maxLength={1000}
+                onChange={(e) => record(e.target.value)}
+              />
+            </div>
+          </DialogPanel>
+          <DialogFooter>
+            <Button variant="ghost" onClick={() => ask(undefined)}>
+              <T>Cancel</T>
+            </Button>
+            <Button
+              disabled={
+                !evidence.trim() ||
+                !!board.tasks.find(
+                  (t) => t.root === confirm?.task?.root && t.workers.some(assignmentLive),
+                )
+              }
+              onClick={() => {
+                if (confirm) void review(confirm, true);
+              }}
+            >
+              {confirm?.task && needsRepair(confirm.task) ? gt`Record override` : gt`Mark done`}
+            </Button>
+          </DialogFooter>
+        </DialogPopup>
+      </Dialog>
       <Dialog
         open={!!draft}
         onOpenChange={(v) => {
@@ -737,8 +1044,9 @@ export function Goals({ project, board, error, home, open }: Props) {
                   <select
                     className="max-w-48 rounded-md border bg-background p-2"
                     value={draft.space}
+                    disabled={!!draft.repairRoot}
                     aria-label={gt`Swarm`}
-                    onChange={(e) => edit({ ...draft, space: e.target.value })}
+                    onChange={(e) => edit({ ...draft, space: e.target.value, mode: undefined })}
                   >
                     {options}
                     {!stewards && (
@@ -772,11 +1080,72 @@ export function Goals({ project, board, error, home, open }: Props) {
                     <T>Priority</T>
                   </label>
                 </div>
-                <p className="text-xs text-muted-foreground">
-                  {draft.kind === "dream"
-                    ? gt`Plan mode · Local review only`
-                    : gt`Supervised · New worktree for edits`}
-                </p>
+                <div className="space-y-2 border-t pt-3 text-xs text-muted-foreground">
+                  <div className="flex flex-wrap items-center gap-2">
+                    {draft.kind === "dream" ? gt`Plan mode · Local review only` : tools.permissions}
+                    <span>
+                      {draft.mode ? gt`Issue override` : gt`Swarm default`} · {labels.mode(mode)}
+                    </span>
+                    {draft.mode && (
+                      <Button
+                        variant="ghost"
+                        size="xs"
+                        onClick={() => edit({ ...draft, mode: undefined })}
+                      >
+                        <T>Reset</T>
+                      </Button>
+                    )}
+                  </div>
+                  {draft.kind !== "dream" && (
+                    <p>
+                      {draft.space === "new"
+                        ? gt`New Stewards swarm · 4 agents`
+                        : invite.join(", ")}{" "}
+                      · {gt`New worktree for edits`}
+                    </p>
+                  )}
+                  {invite.map((name) => {
+                    const profile = inviteTeam.agents.find((a) => a.name === name);
+                    if (!profile?.mode && !profile?.model) return null;
+                    return (
+                      <p key={name}>
+                        {name} ·{" "}
+                        {profile.model?.model ?? (auto ? gt`Auto mix` : tools.selection?.model)} ·{" "}
+                        {labels.mode(
+                          profile.mode && isRuntimeModeAbove(mode, profile.mode)
+                            ? profile.mode
+                            : mode,
+                        )}
+                      </p>
+                    );
+                  })}
+                  {draft.repairRoot && (
+                    <p>
+                      <T>
+                        Retry in this conversation. Previous attempts stay in history. Attachments
+                        are not copied.
+                      </T>
+                    </p>
+                  )}
+                  <p>
+                    {auto
+                      ? tools.available.map((m) => m.model).join(" + ")
+                      : tools.selection?.model}
+                  </p>
+                  {!tools.modeAllowed && (
+                    <p className="text-warning">
+                      <T>Choose an available permission mode.</T>
+                    </p>
+                  )}
+                  {draft.kind === "setup" && (
+                    <p>
+                      <T>Without a first commit, choose Supervised for plan-only setup.</T>
+                    </p>
+                  )}
+                  <T>
+                    Home access is verified on the first agent read. A missing plan holds the team.
+                  </T>
+                </div>
               </div>
             </DialogPanel>
             <DialogFooter>
@@ -788,7 +1157,7 @@ export function Goals({ project, board, error, home, open }: Props) {
                 {ops.continuous ? gt`Add to running backlog` : gt`Backlog`}
               </Button>
               <Button
-                disabled={!draft.title.trim()}
+                disabled={!draft.title.trim() || !tools.modeAllowed || !tools.selection}
                 onClick={() => commit({ ...draft, note: undefined, status: "ready" })}
               >
                 <Play />

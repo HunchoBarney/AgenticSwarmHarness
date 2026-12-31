@@ -1,29 +1,43 @@
 """Local SwarmChat host. The only GUI transport is a private pipe owned by Relay.app."""
+
 import hashlib
 import json
 import os
-from pathlib import Path
 import re
 import shlex
 import sqlite3
-import uuid
 import sys
 import threading
 import time
+import uuid
+from datetime import datetime, timezone
+from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent
 sys.path.insert(0, str(ROOT))
 
 import operations as ops
 from swarmchat import api, config, server
-from swarmchat.client import Client
+from swarmchat.client import Client, ClientError
 from swarmchat.store import read_json
 
 HUMAN = "relay.user"
-INACTIVE = {"stopped", "cancelled", "interrupted", "failed", "rolled_back"}
+INACTIVE = {"stopped", "cancelled", "interrupted", "failed", "rolled_back", "blocked", "never_started"}
 TERMINAL = INACTIVE | {"completed"}
+BUSY = {"running", "starting", "stopping", "steered"}
+WAITS = {"no_provider", "no_model", "permission", "missing_checkout"}
+READ_ERRORS = {"read_denied", "read_unreachable", "read_unconfirmed"}
 PLAN = "Team plan\n"
 BASE = Path.home() / "Library/Application Support/Relay/SwarmChat"
+
+
+def matching(db, sql, values, params=()):
+    # Respect SQLite's variable limit on older Macs. Each lookup uses an
+    # indexed message or assignment ID, including when a topic has many posts.
+    values = list(values)
+    for i in range(0, len(values), 500):
+        batch = values[i:i+500]
+        yield from db.execute(sql.format(",".join("?" for _ in batch)), [*batch, *params])
 
 
 class Home:
@@ -61,10 +75,12 @@ class Home:
         """)
         for key, task in read_json(str(self.folder / "links.json"), {}).items():
             self.db.execute("INSERT OR IGNORE INTO tasks VALUES (?,?)", (key, json.dumps(task)))
-        self.links = {k: json.loads(v) for k, v in self.db.execute("SELECT * FROM tasks ORDER BY rowid")}
         if "at" not in {row[1] for row in self.db.execute("PRAGMA table_info(directs)")}:
             self.db.execute("ALTER TABLE directs ADD COLUMN at TEXT")
         ops.init(self.db)
+        self.audit_cache = {}
+        self.load()
+        self.repair()
         # Only legacy queues lack a frozen dispatch envelope.
         durable = {mid for ids, in self.db.execute("SELECT ids FROM launches") for mid in json.loads(ids)}
         for task in self.links.values():
@@ -79,6 +95,8 @@ class Home:
         self.next_room=0
         self.rows = {}
         self.roots = {}
+        self.topics = {}
+        self.mentions = {}
         self.version = 0
         self.exit = threading.Event()
         self.collect()
@@ -95,17 +113,47 @@ class Home:
             if not self.exit.wait(0.12):
                 os.write(2, b".")
 
+    def load(self):
+        self.links = {}
+        self.current = {}
+        self.assignments = {}
+        self.messages = {}
+        self.followers = {}
+        self.position = {}
+        self.pinned = set()
+        for data, in self.db.execute("SELECT data FROM tasks ORDER BY rowid"):
+            self.index(json.loads(data))
+
+    def index(self, task):
+        key = task["key"]
+        fresh = key not in self.links
+        if fresh:
+            self.position[key] = len(self.links)
+        self.links[key] = task
+        if not task["workers"]:
+            return
+        self.assignments.setdefault(task["root"], {})[key] = None
+        if task.get("goal") or any(w.get("state") != "completed" for w in task["workers"]):
+            self.pinned.add(key)
+        else:
+            self.pinned.discard(key)
+        for worker in task["workers"]:
+            thread = worker["threadId"]
+            message = worker["messageId"]
+            self.messages[thread, message] = task, worker
+            owner = worker.get("ownerMessageId")
+            if owner and owner != message:
+                self.followers.setdefault((thread, owner), set()).add(message)
+            if fresh or thread not in self.current or self.current[thread][0]["key"] == key:
+                self.current[thread] = (task, worker)
+
     def save(self, task):
         self.db.execute("INSERT INTO tasks VALUES (?,?) ON CONFLICT(key) DO UPDATE SET data=excluded.data",
                         (task["key"], json.dumps(task)))
-        self.links[task["key"]] = task
+        self.index(task)
 
     def latest(self):
-        current = {}
-        for task in self.links.values():
-            for worker in task["workers"]:
-                current[worker["threadId"]] = (task, worker)
-        return current
+        return self.current
 
     def close(self):
         self.exit.set()
@@ -167,6 +215,11 @@ class Home:
                 parent = m.get("reply_to")
                 root = self.roots.get(parent, parent) or m["id"]
                 self.roots[m["id"]] = root
+                self.topics.setdefault(root, {})[m["id"]] = None
+                if HUMAN in m.get("mentions", []):
+                    self.mentions[m["id"]] = None
+                else:
+                    self.mentions.pop(m["id"], None)
                 if m["id"] not in self.rows and self.version and m["from"]!=HUMAN:
                     ops.record(self.db,self.store.display(m["from"]),"home",root,detail=m["id"],
                                evidence={"text":ops.digest(m["text"])})
@@ -178,66 +231,129 @@ class Home:
                     "seen": [self.store.display(u) for u in m.get("reactions", {}).get("👀", [])]}
             self.version = chat.seq
 
-    def activity(self):
+    def activity(self, rows):
         # Only the Agents tab asks for these events. Never copy DM contents,
         # read positions or text from private T3 threads into the graph.
         events = []
-        for msg in list(self.rows.values())[-500:]:
+        posts = [m["id"] for m in rows]
+        transfers = dict(matching(self.db, """
+            SELECT o.msg,r.name FROM outbox o JOIN transfers t ON t.id=substr(o.source,7)
+            JOIN routes r ON t.destination=r.room
+            WHERE o.source LIKE 'share/%' AND t.delivered IS NOT NULL AND o.msg IN ({})
+        """, posts[-500:]))
+        for msg in rows[-500:]:
             parent = self.rows.get(msg["parent"])
             target = parent["author"] if parent else "home"
             kind = "reply" if parent else "post"
-            if target in (msg["author"], "Karan"):
-                target, kind = "home", "post"
+            if msg["id"] in transfers:
+                target, kind = "@" + transfers[msg["id"]], "transfer"
             events.append(dict(id=msg["id"], root=msg["root"], at=msg["at"], kind=kind,
                                to=target, **{"from": msg["author"]}))
-            for name in set(msg["mentions"]):
+            for name in sorted(set(msg["mentions"])):
                 recipient = self.store.display(name)
-                if recipient not in (msg["author"], target, "Karan"):
+                if recipient != msg["author"]:
                     events.append(dict(id=msg["id"] + "/" + name, root=msg["root"], at=msg["at"],
                                        kind="mention", to=recipient, **{"from": msg["author"]}))
-        for msg, post, sender, recipient, at in self.db.execute(
-                "SELECT msg,post,sender,recipient,at FROM directs WHERE at IS NOT NULL ORDER BY rowid DESC LIMIT 500"):
-            if post in self.rows:
-                events.append(dict(id=msg, root=self.rows[post]["root"], at=at, kind="dm",
-                                   to=self.store.display(recipient), **{"from": self.store.display(sender)}))
+        for msg, post, sender, recipient, at in matching(self.db, """
+                SELECT msg,post,sender,recipient,at FROM directs
+                WHERE post IN ({}) AND at IS NOT NULL ORDER BY rowid DESC LIMIT 500
+        """, posts):
+            events.append(dict(id=msg, root=self.roots[post], at=at, kind="dm",
+                               to=self.store.display(recipient), **{"from": self.store.display(sender)}))
         return sorted(events, key=lambda e: e["at"])[-500:]
 
-    def revision(self):
+    def revision(self, req):
         self.collect()
-        return f"{self.store.feed.id}/{self.version}/{self.db.total_changes}/" + str(
-            self.db.execute("PRAGMA data_version").fetchone()[0])
+        policy = (req["agents"], req.get("draining", []), req.get("limits", {}))
+        version = self.db.execute("PRAGMA data_version").fetchone()[0]
+        return f"{self.store.feed.id}/{self.version}/{self.db.total_changes}/{version}/{ops.digest(json.dumps(policy))}"
+
+    def page(self, req):
+        limit = req.get("limit")
+        if not limit:
+            return list(self.rows.values()), list(self.links.values()), False
+        query = req.get("query", "").casefold()
+        roots = set()
+        more = False
+        for row in reversed(self.rows.values()):
+            if not query or query in (row["author"] + " " + row["text"]).casefold():
+                roots.add(row["root"])
+                if len(roots) > limit:
+                    roots.remove(row["root"])
+                    more = True
+                    break
+        roots.update(req.get("include", []))
+        if req.get("notifications"):
+            roots.update(self.roots[msg] for msg in self.mentions)
+        rows = [self.rows[msg] for root in roots for msg in self.topics.get(root, ())]
+        rows.sort(key=lambda m: m["seq"])
+        keys = {key for root in roots for key in self.assignments.get(root, ())}
+        if req.get("live"):
+            # Scheduling and Overview must also see work outside the feed page.
+            keys.update(self.pinned)
+        return rows, [self.links[k] for k in sorted(keys, key=self.position.get)], more
 
     def snapshot(self, req):
-        revision = self.revision()
+        revision = self.revision(req)
         if req.get("revision") == revision:
             return None
-        rows = list(self.rows.values())
-        # Page by topic, never by an unrelated slice of the task list.
-        limit = req.get("limit")
-        more = False
-        if limit:
-            query = req.get("query", "").casefold()
-            roots = list(dict.fromkeys(m["root"] for m in reversed(rows)
-                                      if query in (m["author"] + " " + m["text"]).casefold()))
-            more = len(roots) > limit
-            visible = set(roots[:limit]) | set(req.get("include", []))
-            if req.get("notifications"):
-                visible.update(m["root"] for m in rows if HUMAN in m["mentions"])
-            rows = [m for m in rows if m["root"] in visible]
+        rows, tasks, more = self.page(req)
         seen = {}
-        for msg, member in self.db.execute("SELECT * FROM receipts"):
-            if msg in self.rows and self.rows[msg]["author"].lower() == member:
+        for msg, member in matching(self.db, "SELECT msg,member FROM receipts WHERE msg IN ({})",
+                                    (m["id"] for m in rows)):
+            if self.rows[msg]["author"].lower() != member:
+                seen.setdefault(msg, []).append(self.store.display(member))
+        ids = {t["id"] for t in tasks if t["workers"]}
+        counts = dict(matching(self.db, "SELECT post,COUNT(*) FROM directs WHERE post IN ({}) GROUP BY post", ids))
+        plans = dict(matching(self.db, "SELECT post,plan FROM teams WHERE post IN ({}) AND plan IS NOT NULL", ids))
+        checks = {(post, name): (at, error) for post, name, at, error in matching(self.db,
+                  "SELECT post,member,read_at,error FROM board_reads WHERE post IN ({})", ids)}
+        # Updates are public replies under a common root. Use their outbox
+        # identities to separate successive attempts by the same participant.
+        reports = dict(matching(self.db, "SELECT source,msg FROM outbox WHERE source IN ({})",
+                       ("model/" + w["sent"][-1] for t in tasks for w in t["workers"] if w.get("sent"))))
+        available = set(req["agents"]) | set(req.get("draining", []))
+        full = "parallel" in req and self.capacity(req, self.current) <= 0
+        limited = self.limited(req)
+        visible = []
+        for task in tasks:
+            if not task["workers"]:
                 continue
-            seen.setdefault(msg, []).append(self.store.display(member))
-        counts = dict(self.db.execute("SELECT post,COUNT(*) FROM directs GROUP BY post"))
+            post = task["id"]
+            plan = plans.get(post)
+            lead = task.get("lead")
+            captain = next((w for w in task["workers"] if w["name"] == lead), None)
+            workers = []
+            for worker in task["workers"]:
+                w = {k: v for k, v in worker.items() if k not in ("sent","choice","machine","resume")}
+                if worker.get("sent"):
+                    last = reports.get("model/" + worker["sent"][-1])
+                    if last:
+                        w["lastPost"] = last
+                if not task.get("assignment"):
+                    at, error = checks.get((post, w["name"].lower()), (None, None))
+                    if at:
+                        w["readAt"] = at
+                    elif error:
+                        w["reason"] = error
+                if w.get("state") == "queued":
+                    if w["name"] not in available or (captain and not plan
+                            and captain.get("state") == "queued" and lead not in available):
+                        w["reason"] = "paused"
+                    elif captain and not plan and w["name"] != lead:
+                        w["reason"] = "waiting_plan"
+                    elif (full or w["name"] in limited) and not w.get("reason"):
+                        w["reason"] = "capacity"
+                workers.append(w)
+            item = dict(task, workers=workers, directCount=0 if task.get("assignment") else counts.get(post, 0))
+            if plan:
+                item["planId"] = plan
+            visible.append(item)
         return {"messages": [dict(m, seen=sorted(set(m["seen"] + seen.get(m["id"], [])))) for m in rows],
-                "tasks": [dict(t, directCount=counts.get(t["id"], 0) if not t["key"].startswith("peer-") else 0,
-                          workers=[{k: v for k, v in w.items() if k not in ("sent","choice","machine","resume")}
-                          for w in t["workers"]]) for t in self.links.values() if t["workers"]],
-                "revision": revision, "more": more,
+                "tasks": visible, "revision": revision, "more": more,
                 **({"drafts":ops.proposals(self)} if req.get("drafts") else {}),
-                **({"activity": self.activity()} if req.get("activity") else {}),
-                "mentions": [m["id"] for m in self.rows.values() if HUMAN in m["mentions"]]}
+                **({"activity": self.activity(rows)} if req.get("activity") else {}),
+                "mentions": list(self.mentions)}
 
     def publish(self, source, name, text, parent, match_after=None):
         # SwarmChat and SQLite have separate commits. A restart between them
@@ -393,9 +509,11 @@ class Home:
             if wake:
                 task = self.links[d["key"]]
                 worker = next(w for w in task["workers"] if w["threadId"] == d["threadId"])
+                follow = {k: v for k, v in worker.items()
+                          if k not in ("turnState", "reason", "run", "error", "deniedMode", "readAt")}
                 self.save(dict(task, key="peer-" + d["delivery"], private=bool(d.get("dms")),
                                assignment=task.get("assignment", task["key"]), workers=[
-                    dict(worker, messageId=d["delivery"], ownerMessageId=d["delivery"], state="running", sent=[])]))
+                    dict(follow, messageId=d["delivery"], ownerMessageId=d["delivery"], state="running", sent=[])]))
             self.db.execute("COMMIT")
         except Exception:
             self.db.execute("ROLLBACK")
@@ -408,28 +526,218 @@ class Home:
                         "(SELECT thread FROM seats WHERE thread=? AND post=?)",
                         (worker["threadId"], task["id"]))
 
+    def limited(self, req, delivery=None):
+        limits = req.get("limits")
+        if not limits:
+            return set()
+        left = dict(limits)
+        for _, w in self.current.values():
+            if w["name"] in left and w.get("state") in BUSY:
+                left[w["name"]] -= 1
+        for key in self.wake_slots:
+            if key == delivery:
+                continue
+            row = self.db.execute("SELECT body FROM inbox WHERE id=?", (key,)).fetchone()
+            if row and (member := json.loads(row[0])["name"]) in left:
+                left[member] -= 1
+        return {name for name, slots in left.items() if slots <= 0}
+
     def capacity(self, req, latest):
         # A peer wake also starts a turn. Hold its place between the check and
         # the T3 acknowledgement, and release abandoned reservations.
         now = time.monotonic()
         self.wake_slots = {key: expiry for key, expiry in self.wake_slots.items()
                            if expiry > now and self.db.execute("SELECT 1 FROM inbox WHERE id=?", (key,)).fetchone()}
-        busy = {"running", "starting", "stopping", "steered"}
         return min(max(1, min(64, int(req["parallel"]))), req.get("remaining", 64)) - len(self.wake_slots) - sum(
-            w.get("state") in busy for _, w in latest.values())
+            w.get("state") in BUSY for _, w in latest.values())
+
+    def plan(self, task):
+        value = self.db.execute("SELECT plan FROM teams WHERE post=?", (task["id"],)).fetchone()
+        return value and value[0]
+
+    def record(self, task, worker, receipt=None):
+        evidence = dict(attempt=task["key"], post=task["id"], message=worker["messageId"],
+                        receipt=receipt)
+        for key in ("ownerMessageId", "turnState", "readAt", "reason", "requestedMode",
+                    "resolvedMode", "deniedMode", "provider", "run"):
+            if key in worker:
+                evidence[key] = worker[key]
+        ops.record(self.db, worker["name"], worker["state"], task["root"], worker["threadId"],
+                   worker.get("error") or worker.get("reason") or worker.get("model", ""), evidence)
+
+    def missing_plan(self, task, lead, legacy=False):
+        # A provider finish is not a plan. No further poll, model or available
+        # seat should be needed to settle the rest of this assignment.
+        for worker in task["workers"]:
+            if worker is lead:
+                continue
+            old_failure = (legacy and task.get("missingPlan") and worker.get("state") == "failed"
+                           and not worker.get("turnState"))
+            if worker.get("state") == "queued" or old_failure:
+                worker.update(state="never_started", reason="missing_plan")
+                self.stop_seat(worker, task)
+                self.record(task, worker)
+        task["missingPlan"] = True
+        if lead["state"] == "completed":
+            lead.update(state="blocked", turnState="completed")
+        lead.setdefault("reason", "missing_plan")
+        self.stop_seat(lead, task)
+
+    def finish(self, task, worker, state, receipt=None):
+        worker.update(state=state, turnState=state)
+        check = self.db.execute(
+            "SELECT read_at,error FROM board_reads WHERE message=? AND post=? AND member=?",
+            (worker["messageId"], task["id"], worker["name"].lower()),
+        ).fetchone()
+        if check:
+            self.db.execute("UPDATE board_reads SET active=0 WHERE post=? AND member=?",
+                            (task["id"], worker["name"].lower()))
+            at, error = check
+            if at:
+                worker["readAt"] = at
+                # A retry in the same turn can succeed. Preserve the first
+                # failure in the ledger without marking that turn blocked.
+                if worker.get("reason") in READ_ERRORS:
+                    worker.pop("reason")
+            elif state == "completed" or error:
+                worker.setdefault("reason", error or "read_unconfirmed")
+        if worker.get("reason") in READ_ERRORS and state in ("completed", "failed"):
+            worker["state"] = "blocked"
+        if task.get("lead") == worker["name"] and not self.plan(task) and not task.get("assignment"):
+            self.missing_plan(task, worker)
+        if worker["state"] in INACTIVE:
+            self.stop_seat(worker, task)
+        self.record(task, worker, receipt)
+        self.save(task)
+
+    def linked(self, worker):
+        thread = worker["threadId"]
+        owner = worker.get("ownerMessageId", worker["messageId"])
+        for message in (owner, *self.followers.get((thread, owner), ())):
+            if (thread, message) in self.messages:
+                yield self.messages[thread, message]
+
+    def repair(self):
+        # Build 17 only settled the last steer and marked unstarted seats
+        # failed. Reconcile from the actual owner, preserving the original log.
+        with self.db:
+            self.db.execute("BEGIN IMMEDIATE")
+            for task, worker in self.messages.values():
+                owner = worker.get("ownerMessageId")
+                if owner and owner != worker["messageId"] and worker.get("state") in ("stopping", "steered"):
+                    _, source = self.messages.get((worker["threadId"], owner), (None, None))
+                    if not source:
+                        worker["reason"] = "owner_missing"
+                        self.finish(task, worker, "interrupted")
+                    elif source.get("state") in TERMINAL:
+                        self.finish(task, worker, source.get("turnState", source["state"]))
+                if (task.get("lead") == worker["name"] and not task.get("assignment")
+                        and worker.get("state") in TERMINAL and not worker.get("turnState")
+                        and worker.get("reason") != "missing_plan"
+                        and not self.plan(task)):
+                    worker["turnState"] = worker["state"]
+                    self.missing_plan(task, worker, legacy=True)
+                    self.record(task, worker)
+                    self.save(task)
+
+    def state(self, req, task, worker):
+        status = req["state"]
+        previous = worker.get("state")
+        if previous in TERMINAL or (status == "running" and previous not in (None, "starting")):
+            return True
+        receipt = dict(req.get("receipt") or {})
+        if receipt.get("error"):
+            receipt["error"] = re.sub(r"(?i)(?:bearer\s+|(?:token|key|secret|password)[=:]\s*)\S+",
+                                      "[redacted]", " ".join(receipt["error"].split()))[:240]
+            worker.setdefault("error", receipt["error"])
+        if receipt.get("errorCategory"):
+            worker.setdefault("reason", receipt["errorCategory"])
+        for key in ("run", "provider", "requestedMode", "resolvedMode", "deniedMode"):
+            if receipt.get(key):
+                worker[key] = receipt[key]
+        if req.get("model"):
+            worker["model"] = req["model"]
+        if status == "steered":
+            owner = req["ownerMessageId"]
+            thread = worker["threadId"]
+            if owner == worker["messageId"]:
+                raise ValueError("Steer cannot own itself")
+            worker["ownerMessageId"] = owner
+            self.db.execute("DELETE FROM inbox WHERE thread=?", (thread,))
+            _, source = self.messages.get((thread, owner), (None, None))
+            if not source:
+                worker["reason"] = "owner_missing"
+                self.finish(task, worker, "interrupted", receipt)
+                return True
+            if source.get("state") in TERMINAL:
+                self.finish(task, worker, source.get("turnState", source["state"]), receipt)
+                return True
+            if previous == "stopping" or source.get("state") == "stopping":
+                status = "stopping"
+        if status in TERMINAL:
+            self.finish(task, worker, status, receipt)
+            for sibling, peer in self.linked(worker):
+                if peer is worker or peer.get("state") in TERMINAL:
+                    continue
+                # Each steer has its own request, read receipt and outcome.
+                # Only provider evidence is common to the entire turn.
+                for key in ("run", "provider", "resolvedMode", "deniedMode"):
+                    if key in worker:
+                        peer[key] = worker[key]
+                self.finish(sibling, peer, status, receipt)
+        else:
+            worker["state"] = status
+            self.record(task, worker, receipt)
+            self.save(task)
+            if status == "stopping" and worker.get("ownerMessageId"):
+                self.stop({"threadId": worker["threadId"], "messageId": worker["messageId"]})
+        return True
+
+    def stop(self, req):
+        targets = set()
+        exact = req.get("threadId"), req.get("messageId")
+        if all(exact) and exact not in self.messages:
+            return False
+        # The scale preview may be stale by the time the user confirms it.
+        if req.get("queuedOnly") and (not all(exact) or self.messages[exact][1].get("state") != "queued"):
+            return False
+        candidates = [(exact, self.messages[exact])] if all(exact) else self.messages.items()
+        for (thread, msg), (task, worker) in candidates:
+            if (task["root"] != req.get("root", task["root"]) or thread != req.get("threadId", thread)
+                    or msg != req.get("messageId", msg)):
+                continue
+            if worker.get("state") not in TERMINAL or self.current[thread][1] is worker:
+                targets.update((thread, peer["messageId"]) for _, peer in self.linked(worker))
+        for identity in targets:
+            thread, _ = identity
+            task, worker = self.messages[identity]
+            if self.current[thread][1] is worker:
+                self.stop_seat(worker, task)
+                self.db.execute("DELETE FROM inbox WHERE thread=?", (thread,))
+            if worker.get("state") in TERMINAL or worker.get("state") == "stopping":
+                continue
+            ops.record(self.db, "Karan", "stop", task["root"], thread, worker["name"],
+                       dict(attempt=task["key"], message=worker["messageId"], run=worker.get("run")))
+            if worker.get("state") == "queued":
+                worker.pop("reason", None)
+                worker["state"] = "stopped"
+                if task.get("lead") == worker["name"]:
+                    self.missing_plan(task, worker)
+            else:
+                worker["state"] = "stopping"
+            self.save(task)
+        return True
 
     def admit(self, req):
-        # Serialized by the host pipe. One shared limit for new Home launches
-        # in this repository, even when two tasks are posted at once.
         task = self.links[req["key"]]
         latest = self.latest()
         capacity = self.capacity(req, latest)
         pending = set(req["pending"])
         cancelled = set(req["cancelled"])
         lead = task.get("lead")
-        captain = next((w for w in task["workers"] if w["name"] == lead), None)
-        plan = self.db.execute("SELECT plan FROM teams WHERE post=?", (task["id"],)).fetchone()
-        ready = not lead or bool(plan and plan[0])
+        ready = not lead or self.plan(task)
+        available = set(req["agents"]) | set(req.get("draining", []))
+        limited = self.limited(req)
         result = {}
         for worker in task["workers"]:
             mid = worker["messageId"]
@@ -438,22 +746,22 @@ class Home:
             if worker.get("state") != "queued":
                 result[mid] = "stopped"
                 continue
-            if (mid in cancelled or latest[worker["threadId"]][1] is not worker
-                    or worker["name"] not in req["agents"]):
+            if mid in cancelled or latest[worker["threadId"]][1] is not worker:
                 worker["state"] = "stopped"
-            elif worker is not captain and not ready:
-                if not captain or captain.get("state") not in TERMINAL:
-                    continue
-                worker["state"] = "failed"
-                task["missingPlan"] = True
-            elif capacity > 0:
-                worker["state"] = "starting"
-                capacity -= 1
-            else:
-                continue
-            if worker["state"] in TERMINAL:
                 self.stop_seat(worker, task)
-            ops.record(self.db,worker["name"],worker["state"],task["root"],worker["threadId"],worker.get("model",""))
+                if worker["name"] == lead and not ready:
+                    self.missing_plan(task, worker)
+            elif (worker["name"] not in available or worker["name"] in limited
+                  or (worker["name"] != lead and not ready) or capacity <= 0):
+                continue
+            else:
+                worker["state"] = "starting"
+                self.db.execute("UPDATE board_reads SET active=1 WHERE post=? AND member=?",
+                                (task["id"], worker["name"].lower()))
+                capacity -= 1
+            worker.pop("reason", None)
+            worker.pop("deniedMode", None)
+            self.record(task, worker)
             result[mid] = worker["state"]
         if result:
             self.save(task)
@@ -491,19 +799,28 @@ class Home:
             self.db.execute("COMMIT")
         except Exception:
             self.db.execute("ROLLBACK")
-            self.links[req["key"]] = task
+            self.load()
             raise
         return {"root": task["root"], "id": post, "folder": self.folder.name}
 
     def handle(self, req):
         # Pausing a profile blocks new work, without revoking the channel
         # membership of a writer while its current task is still running.
-        active = (w["name"] for _, w in self.latest().values()
-                  if w.get("state") in ("running", "starting", "steered", "stopping"))
+        draining = set(req.get("draining", []))
+        active = (w["name"] for _, w in self.latest().values() if w.get("state") in BUSY
+                  or (w.get("state") == "queued" and w["name"] in draining))
         self.sync(list(dict.fromkeys([*req["agents"], *active])))
         op = req["op"]
-        if op == "admit":
-            return self.admit(req)
+        if op in ("admit", "stop", "state", "wait"):
+            self.db.execute("BEGIN IMMEDIATE")
+            try:
+                result = self.transition(req)
+                self.db.commit()
+                return result
+            except Exception:
+                self.db.rollback()
+                self.load()
+                raise
         if op == "extend":
             return self.extend(req)
         if op in ("review", "apply", "undo"):
@@ -511,8 +828,14 @@ class Home:
             if not any(t["root"] == req["root"] for t in self.links.values()):
                 raise ValueError("Unknown topic")
             result = review(self.db,req)
+            if result.get("ready"):
+                result["folder"] = self.folder.name
+                verifier = next((w["name"].lower() for t in self.links.values()
+                                 if t["root"] == req["root"] for w in t["workers"]), None)
+                if verifier:
+                    result["verifier"] = verifier
             ops.record(self.db,"Karan",op,req["root"],detail=result.get("error") or result.get("commit") or "",
-                       evidence={"heads":result.get("heads"),"branch":result.get("branch")})
+                       evidence={k:result.get(k) for k in ("heads", "branch", "tests", "override")})
             return result
         if op == "read":
             return self.snapshot(req)
@@ -531,7 +854,8 @@ class Home:
             return "\n".join(row[2] for row in sorted(matches, reverse=True)[:3])
         if op == "recover":
             return [dict(w, key=t["key"], at=t["at"]) for t in self.links.values()
-                    for w in t["workers"] if w.get("state") in ("starting", "running", "stopping")]
+                    for w in t["workers"] if w.get("state") in ("starting", "running", "stopping")
+                    and w.get("ownerMessageId", w["messageId"]) == w["messageId"]]
         if op == "inbox":
             return self.inbox()
         if op == "ack":
@@ -552,21 +876,13 @@ class Home:
                 self.db.execute("DELETE FROM inbox WHERE id=?", (req["delivery"],))
                 return False
             if req.get("wake"):
+                if notice["name"] not in req["agents"]:
+                    return False
                 room = self.capacity(req, self.latest())
-                if room <= 0 and req["delivery"] not in self.wake_slots:
+                if (notice["name"] in self.limited(req, req["delivery"])
+                        or (room <= 0 and req["delivery"] not in self.wake_slots)):
                     return "busy"
                 self.wake_slots[req["delivery"]] = time.monotonic() + 120
-            return True
-        if op == "stop":
-            for thread, (task, worker) in self.latest().items():
-                if task["root"] != req.get("root", task["root"]) or thread != req.get("threadId", thread):
-                    continue
-                self.db.execute("UPDATE cursors SET stopped=1 WHERE thread=?", (thread,))
-                self.db.execute("DELETE FROM inbox WHERE thread=?", (thread,))
-                if worker.get("state") not in TERMINAL:
-                    ops.record(self.db,"Karan","stop",task["root"],thread,worker["name"])
-                    worker["state"] = "stopped" if worker.get("state") == "queued" else "stopping"
-                    self.save(task)
             return True
         if op == "post":
             root = req.get("root")
@@ -612,7 +928,7 @@ class Home:
                     self.db.execute("COMMIT")
                 except Exception:
                     self.db.execute("ROLLBACK")
-                    self.links.pop(task["key"], None)
+                    self.load()
                     raise
             return {"root": task["root"], "id": task["id"], "folder": self.folder.name}
         if op == "trace":
@@ -621,70 +937,116 @@ class Home:
             self.db.execute("BEGIN IMMEDIATE")
             try:
                 for item in req["events"]:
-                    evidence=item["evidence"]
-                    if not self.db.execute("INSERT OR IGNORE INTO traced VALUES (?,?,?)",
-                            (worker["threadId"],evidence["run"],evidence["item"])).rowcount:
+                    evidence = dict(item["evidence"], attempt=task["key"], post=task["id"],
+                                    message=worker["messageId"])
+                    if not ops.new_trace(self.db, worker["threadId"], evidence):
                         continue
                     ops.record(self.db,worker["name"],item["action"],task["root"],worker["threadId"],
-                               item.get("detail",""),item.get("evidence"))
+                               item.get("detail",""),evidence)
                 self.db.commit()
             except Exception:
                 self.db.rollback()
                 raise
             return True
-        if op not in ("update", "state"):
+        if op != "update":
             raise ValueError("Unknown request")
         task = self.links[req["key"]]
         worker = next(w for w in task["workers"] if w["messageId"] == req["messageId"])
-        if op == "update":
-            sent = worker.setdefault("sent", [])
-            if not task.get("private") and req["source"] not in sent and req["text"].strip():
-                self.publish("model/" + req["source"], worker["name"].lower(), req["text"],
-                             task["root"], int(task["id"].split(":")[1]))
-                sent.append(req["source"])
-        else:
-            if req["state"] != "running" or worker.get("state") in (None, "starting"):
-                if req.get("ownerMessageId"):
-                    worker["ownerMessageId"] = req["ownerMessageId"]
-                    self.db.execute("DELETE FROM inbox WHERE thread=?", (worker["threadId"],))
-                worker["state"] = req["state"]
-                if req.get("model"):
-                    worker["model"]=req["model"]
-                ops.record(self.db, worker["name"],req["state"],task["root"],worker["threadId"],
-                           worker.get("model",""),dict(message=req["messageId"],receipt=req.get("receipt")))
-                # A steered task shares its original provider run. Completion
-                # of that run is the only terminal event T3 will send.
-                if req["state"] == "steered":
-                    owner = next((w for t in reversed(self.links.values()) for w in t["workers"]
-                                  if w["messageId"] == worker["ownerMessageId"]
-                                  and w["threadId"] == worker["threadId"]), None)
-                    if owner and owner.get("state") in TERMINAL:
-                        worker["state"] = owner["state"]
-                elif req["state"] in TERMINAL:
-                    current, peer = self.latest()[worker["threadId"]]
-                    if peer.get("ownerMessageId") == worker["messageId"] and current is not task:
-                        peer["state"] = req["state"]
-                        self.save(current)
-        self.save(task)
+        sent = worker.setdefault("sent", [])
+        if not task.get("private") and req["source"] not in sent and req["text"].strip():
+            self.publish("model/" + req["source"], worker["name"].lower(), req["text"],
+                         task["root"], int(task["id"].split(":")[1]))
+            sent.append(req["source"])
+            self.save(task)
         return True
+
+    def transition(self, req):
+        if req["op"] == "admit":
+            return self.admit(req)
+        if req["op"] == "stop":
+            return self.stop(req)
+        task = self.links[req["key"]]
+        worker = next(w for w in task["workers"] if w["messageId"] == req["messageId"])
+        if req["op"] == "wait":
+            reason = req["reason"]
+            if reason not in WAITS:
+                raise ValueError("Unknown queue wait")
+            if worker.get("state") == "queued" and worker.get("reason") != reason:
+                worker["reason"] = reason
+                if reason == "permission" and worker.get("requestedMode"):
+                    worker["deniedMode"] = worker["requestedMode"]
+                else:
+                    worker.pop("deniedMode", None)
+                self.record(task, worker)
+                self.save(task)
+            return True
+        return self.state(req, task, worker)
 
 
 class HomeClient(Client):
+    def call(self, name, params=None, http_timeout=60):
+        # Bound each local Home/brief page, including connection setup. The
+        # upstream one-minute socket timeout can outlive the agent command
+        # and prevent recording why the team did not start. Waits keep their
+        # own deadlines.
+        if name == "read" and params and params.get("thread"):
+            http_timeout = min(http_timeout, 5)
+        return super().call(name, params, http_timeout=http_timeout)
+
     def read(self, *args, **kwargs):
-        result = super().read(*args, **kwargs)
+        if kwargs.get("peek"):
+            return super().read(*args, **kwargs)
         directory = Path(os.environ["SWARMCHAT_CONFIG_DIR"])
-        if not kwargs.get("peek") and result.get("messages"):
-            db = sqlite3.connect(directory.parent / "board.sqlite")
+        member = directory.name
+        db = sqlite3.connect(directory.parent / "board.sqlite")
+        try:
+            # Only an authenticated agent fetching this exact post after
+            # admission can satisfy the gate. A GUI read or reaction cannot.
+            pending = db.execute("""
+                SELECT post,root,thread,attempt,message FROM board_reads
+                WHERE member=? AND active=1 AND read_at IS NULL AND (root=? OR post=?)
+            """, (member, kwargs.get("thread"), kwargs.get("id"))).fetchall()
             try:
-                if sys.argv[2:3] == ["home"]:
-                    read = {m[0] for m in db.execute("SELECT msg FROM receipts WHERE member=?", (directory.name,))}
-                    result["messages"] = [m for m in result["messages"] if m["id"] not in read]
+                result = super().read(*args, **kwargs)
+            except ClientError as exc:
+                denied = exc.status in (401, 403) or re.search(
+                    r"permission denied|operation not permitted|errno (?:1|13)\]", str(exc), re.IGNORECASE)
+                reason = "read_denied" if denied else "read_unreachable"
                 with db:
-                    db.executemany("INSERT OR IGNORE INTO receipts VALUES (?,?)",
-                                   [(m["id"], directory.name) for m in result["messages"] ])
-            finally:
-                db.close()
-        return result
+                    for post, root, thread, attempt, message in pending:
+                        if db.execute("""
+                            UPDATE board_reads SET error=? WHERE post=? AND member=? AND active=1
+                            AND read_at IS NULL AND error IS NULL
+                        """, (reason, post, member)).rowcount:
+                            ops.record(db, member, reason, root, thread, evidence=dict(
+                                attempt=attempt, post=post, message=message, errorCategory=reason))
+                raise
+            messages = result.get("messages", [])
+            if not messages:
+                return result
+            if sys.argv[2:3] == ["home"]:
+                seen = {m[0] for m in matching(db,
+                    "SELECT msg FROM receipts WHERE msg IN ({}) AND member=?",
+                    (m["id"] for m in messages), (member,))}
+                seen.difference_update(row[0] for row in pending)
+                result["messages"] = messages = [m for m in messages if m["id"] not in seen]
+            with db:
+                db.executemany("INSERT OR IGNORE INTO receipts VALUES (?,?)",
+                               [(m["id"], member) for m in messages])
+                delivered = {m["id"] for m in messages if m["from"] == HUMAN and m["text"].strip()}
+                for post, root, thread, attempt, message in pending:
+                    if post not in delivered:
+                        continue
+                    at = datetime.now(timezone.utc).isoformat(timespec="milliseconds")
+                    if db.execute("""
+                        UPDATE board_reads SET read_at=? WHERE post=? AND member=?
+                        AND active=1 AND read_at IS NULL
+                    """, (at, post, member)).rowcount:
+                        ops.record(db, member, "board_read", root, thread, evidence=dict(
+                            attempt=attempt, post=post, message=message, readAt=at))
+            return result
+        finally:
+            db.close()
 
 
 def room_command(args):
@@ -692,13 +1054,15 @@ def room_command(args):
     The local journal only maps its IDs to a Home assignment and T3 recipient.
     """
     from swarmchat.cli import clean
-    from swarmchat.client import ClientError
     directory = Path(os.environ["SWARMCHAT_CONFIG_DIR"])
     member = directory.name
     client = HomeClient()
     db = sqlite3.connect(directory.parent / "board.sqlite")
     action, post, *rest = args
     try:
+        if action == "verify":
+            from integration import verify
+            return verify(db, member, post, rest[0])
         if action in ("share","propose","run"):
             return ops.submit(db,member,post,action,rest)
         if action != "home":
@@ -720,10 +1084,23 @@ def room_command(args):
                 if member != lead or not rest[0].strip():
                     raise ValueError("Only the lead can post a non-empty plan.")
                 if not plan:
+                    check = db.execute("""
+                        SELECT read_at,active,attempt,thread FROM board_reads WHERE post=? AND member=?
+                    """, (post, member)).fetchone()
+                    if check and not (check[0] and check[1]):
+                        raise ValueError(f"Read the shared request with home {seats[member]} before planning.")
                     result = client.send(chat="#home", text=PLAN + rest[0], reply_to=post)
                     plan = result["message"]["id"]
                     with db:
-                        db.execute("UPDATE teams SET plan=? WHERE post=?", (plan, post))
+                        if not db.execute("""
+                            UPDATE teams SET plan=? WHERE post=? AND plan IS NULL AND EXISTS(
+                                SELECT 1 FROM seats JOIN cursors USING(thread)
+                                WHERE post=? AND member=? AND NOT stopped
+                            )
+                        """, (plan, post, post, member)).rowcount:
+                            raise ValueError("The assignment stopped or already received a plan.")
+                        ops.record(db, member, "plan", seats[member], check[3] if check else "",
+                                   plan, dict(post=post, attempt=check[2] if check else None))
                 print("Team plan on Home:", plan)
                 return 0
             if action == "dm":
@@ -811,7 +1188,7 @@ def dispatch(rooms, req):
     project = req["repo"]
     if not project:
         raise ValueError("No project")
-    spaces = req.get("spaces") or [{"id": "", "agents": req["agents"]}]
+    spaces = req.get("spaces") or [dict(req, id="")]
     if not any(space["id"] == "" for space in spaces):
         raise ValueError("Missing project board")
     selected = {}
@@ -831,7 +1208,7 @@ def dispatch(rooms, req):
         return ops.insights(selected)
     if op=="audit":
         room=selected[req.get("space","")][0]
-        return ops.audit(room.db, req.get("after",-1), min(500,req.get("limit",120)))
+        return ops.audit(room.db, req.get("after",-1), req.get("limit",120), room.audit_cache)
     if op=="decision":
         room=selected[req.get("space","")][0]
         ops.record(room.db,"Karan",req["choice"],req.get("root",""),detail=req["title"],evidence=req.get("evidence"))
@@ -844,12 +1221,13 @@ def dispatch(rooms, req):
             sid=keys[first.next_room%len(keys)]
             first.next_room+=1
             room,space=selected[sid]
-            if not space["agents"]:
+            available = set(space["agents"]) | set(space.get("draining", []))
+            if not available:
                 continue
             if not room.db.execute("SELECT 1 FROM launches LIMIT 1").fetchone():
                 continue
             slots=room.capacity(dict(parallel=space.get("parallel",64)),room.latest())
-            item=ops.queued(room,set(req.get("exclude",[])),slots,space["agents"])
+            item=ops.queued(room,set(req.get("exclude",[])),slots,available - room.limited(space))
             if item=="waiting":
                 blocked=True
                 continue
@@ -859,7 +1237,8 @@ def dispatch(rooms, req):
 
     def send(sid):
         room, space = selected[sid]
-        scoped = dict(req, agents=space["agents"])
+        scoped = dict(req, agents=space["agents"], draining=space.get("draining", []),
+                      limits=space.get("limits", {}))
         if "parallel" in space:
             scoped["parallel"] = space["parallel"]
         if op in ("admit", "check"):
@@ -872,7 +1251,7 @@ def dispatch(rooms, req):
     # The aggregate is only a view. No aggregate message goes back through the
     # agents' inboxes. Resolve events by durable IDs, never the open UI tab.
     if op == "read" and len(selected) > 1:
-        revision = json.dumps([(sid, room.revision()) for sid, (room, _) in selected.items()])
+        revision = json.dumps([(sid, room.revision(space)) for sid, (room, space) in selected.items()])
         if req.get("revision") == revision:
             return None
         result = {"messages": [], "tasks": [], "mentions": [], "more": False, "revision": revision}
@@ -893,10 +1272,11 @@ def dispatch(rooms, req):
         return result
     if op in ("inbox", "recover"):
         return [entry for sid in selected for entry in send(sid)]
+    if op == "stop" and req.get("space") is not None:
+        return send(req["space"]) if req["space"] in selected else False
     if op == "stop" and not (req.get("root") or req.get("threadId")):
         for sid in selected:
-            if req.get("space") in (None, sid):
-                send(sid)
+            send(sid)
         return True
     if op in ("read", "recall", "post"):
         return send(req.get("space", ""))
@@ -919,8 +1299,8 @@ def dispatch(rooms, req):
 
 def main():
     os.umask(0o077)
-    if sys.argv[1:2] == ["cli"] and len(sys.argv) >= 3 and sys.argv[2] in ("home", "plan", "brief", "dm","propose","share","run"):
-        if len(sys.argv) != {"home": 4, "plan": 5, "brief": 4, "dm": 6,"share":6,"propose":7,"run":5}[sys.argv[2]]:
+    if sys.argv[1:2] == ["cli"] and len(sys.argv) >= 3 and sys.argv[2] in ("home", "plan", "brief", "dm","propose","share","run","verify"):
+        if len(sys.argv) != {"home": 4, "plan": 5, "brief": 4, "dm": 6,"share":6,"propose":7,"run":5,"verify":5}[sys.argv[2]]:
             sys.exit("Usage: home ROOT | plan POST TEXT | brief POST | dm POST NAME TEXT")
         try:
             return room_command(sys.argv[2:])

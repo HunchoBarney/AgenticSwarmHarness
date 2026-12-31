@@ -364,6 +364,7 @@
 .relay-home [data-status="working"]::before {
   background: var(--color-green-500);
 }
+.relay-home [data-status="blocked"]::before,
 .relay-home [data-status="needs-you"]::before {
   background: var(--warning);
 }
