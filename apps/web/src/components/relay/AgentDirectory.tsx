@@ -11,10 +11,18 @@ import {
   Users,
 } from "lucide-react";
 import type { EnvironmentProject } from "@t3tools/client-runtime/state/shell";
-import { activityTime, swarmHandle, type RelayAgent } from "@t3tools/client-runtime/relay-feed";
+import {
+  assignmentLive,
+  activityTime,
+  swarmHandle,
+  type RelayAgent,
+} from "@t3tools/client-runtime/relay-feed";
 import type { Swarm } from "./SwarmOverview";
 import type { Panel } from "./Dashboard";
-import { type Snapshot, isActive, isStarting, useInterrupt } from "./Swarm";
+import { type Snapshot, isActive, useInterrupt } from "./Swarm";
+import { useComposerTools, useComposerChoices } from "./ComposerTools";
+import { useRunLabels } from "./RunLabels";
+import { NewTask } from "./NewTask";
 import { AgentMap } from "./AgentMap";
 import { ScaleSwarm } from "./ScaleSwarm";
 import { Checkbox } from "../ui/checkbox";
@@ -37,10 +45,12 @@ import { useTeam, type Profile } from "./roster";
 import styles from "./home.module.css";
 
 function ProfileEditor({
+  project,
   team,
   profile,
   close,
 }: {
+  project: EnvironmentProject;
   team: ReturnType<typeof useTeam>;
   profile: Profile | null;
   close: () => void;
@@ -50,6 +60,20 @@ function ProfileEditor({
   const [instructions, setInstructions] = useState(profile?.instructions ?? "");
   const [paused, setPaused] = useState(profile?.paused ?? false);
   const [lead, setLead] = useState(!!profile && team.lead === profile.name);
+  const [limit, setLimit] = useState(profile?.maxRuns?.toString() ?? "");
+  const [override, setOverride] = useState(!!profile?.model || !!profile?.mode);
+  const [choices, change] = useComposerChoices({
+    ...(profile?.model ? { model: profile.model } : {}),
+    ...(profile?.mode ? { mode: profile.mode } : {}),
+  });
+  const tools = useComposerTools({
+    project,
+    choices,
+    change,
+    prompt: instructions,
+    edit: setInstructions,
+    busy: false,
+  });
   const handle = name.trim().toLowerCase();
   const invalid = !/^[a-z][a-z0-9_]{0,23}$/.test(handle);
   const used =
@@ -68,8 +92,18 @@ function ProfileEditor({
         <form
           onSubmit={(e) => {
             e.preventDefault();
-            if (used || invalid) return;
-            team.update({ name: name.trim(), instructions: instructions.trim(), paused }, lead);
+            if (used || invalid || (override && (!tools.selection || !tools.modeAllowed))) return;
+            team.update(
+              {
+                name: name.trim(),
+                instructions: instructions.trim(),
+                paused,
+                model: override ? (tools.selection ?? undefined) : undefined,
+                mode: override ? tools.mode : undefined,
+                maxRuns: limit ? Number(limit) : undefined,
+              },
+              lead,
+            );
             close();
           }}
         >
@@ -115,6 +149,43 @@ function ProfileEditor({
                 />
               </div>
               <Label className="flex items-center justify-between">
+                <T>Concurrent runs</T>
+                <Input
+                  type="number"
+                  min={1}
+                  max={64}
+                  className="w-24"
+                  placeholder={gt`Default`}
+                  value={limit}
+                  onChange={(e) => setLimit(e.target.value)}
+                />
+              </Label>
+              <Label className="flex items-center justify-between">
+                <T>Pin model and access limit</T>
+                <Switch checked={override} onCheckedChange={setOverride} />
+              </Label>
+              {override && (
+                <div className="flex flex-wrap items-center gap-1 text-xs">
+                  {tools.picker}
+                  {tools.permissions}
+                  <p className="text-muted-foreground">
+                    <T>
+                      New runs use this model without fallback. The stricter access setting wins.
+                    </T>
+                  </p>
+                  {!tools.selection && (
+                    <Button variant="outline" size="xs" onClick={tools.setup}>
+                      <T>Set up a provider</T>
+                    </Button>
+                  )}
+                  {!tools.modeAllowed && (
+                    <p className="text-warning">
+                      <T>Choose an available permission mode.</T>
+                    </p>
+                  )}
+                </div>
+              )}
+              <Label className="flex items-center justify-between">
                 <T>Available on Home</T>
                 <Switch checked={!paused} onCheckedChange={(enabled) => setPaused(!enabled)} />
               </Label>
@@ -128,7 +199,10 @@ function ProfileEditor({
             <Button type="button" variant="ghost" onClick={close}>
               <T>Cancel</T>
             </Button>
-            <Button type="submit" disabled={invalid || used}>
+            <Button
+              type="submit"
+              disabled={invalid || used || (override && (!tools.selection || !tools.modeAllowed))}
+            >
               {profile ? gt`Save` : gt`Create agent`}
             </Button>
           </DialogFooter>
@@ -146,6 +220,7 @@ export function AgentDirectory({
   boardError,
   more,
   home,
+  goal,
   show,
   swarm,
   mention,
@@ -158,7 +233,8 @@ export function AgentDirectory({
   board: Snapshot;
   boardError: boolean;
   more: () => void;
-  home: (root?: string) => void;
+  home: (root?: string, message?: string) => void;
+  goal: (root: string) => void;
   show: (panel: Panel) => void;
   swarm: Swarm;
   mention: (profile: RelayAgent) => void;
@@ -172,6 +248,10 @@ export function AgentDirectory({
   const [tab, setTab] = useState<"map" | "grid" | "list" | "chat">("map");
   const [scaling, scale] = useState(false);
   const [selected, select] = useState<string[]>([]);
+  const [handoff, delegate] = useState("");
+  const [to, address] = useState("");
+  const runLabels = useRunLabels();
+  const [stopping, confirm] = useState<Swarm["members"][number]["jobs"]>([]);
   const [observer, observe] = useState("");
   const chat =
     observer && team.roster.some((m) => !m.retired && m.name === observer)
@@ -184,23 +264,22 @@ export function AgentDirectory({
   const live = swarm.members.filter((m) => m.status !== "paused");
   const states = new Set(live.map((m) => m.status));
   function running(m: Member) {
-    return m.jobs.filter(
-      (j) => (j.worker && isStarting(j.worker)) || (j.thread && isActive(j.thread)),
+    return m.jobs.filter((j) =>
+      j.worker ? assignmentLive(j.worker) : j.thread && isActive(j.thread),
     );
   }
-  function stop(m: Member) {
-    for (const j of running(m)) void interrupt(project.environmentId, j.id, j.worker);
+  function inspectAgent(m: Member) {
+    return (
+      <Button size="xs" variant="secondary" onClick={() => view(m.agent.name)}>
+        <T>Inspect agent</T>
+      </Button>
+    );
   }
   function controls(m: Member) {
     const name = m.agent.name;
     const thread = m.primary?.thread;
     return (
       <>
-        {tab === "map" && !profileName && (
-          <Button size="xs" variant="secondary" onClick={() => view(name)}>
-            <T>Profile</T>
-          </Button>
-        )}
         {thread && (
           <>
             <Button
@@ -246,7 +325,7 @@ export function AgentDirectory({
             variant="ghost-destructive"
             title={gt`Stop ${{ name }}`}
             aria-label={gt`Stop ${{ name }}`}
-            onClick={() => stop(m)}
+            onClick={() => confirm(running(m))}
           >
             <Square />
           </Button>
@@ -310,14 +389,16 @@ export function AgentDirectory({
               <T>Scale swarm</T>
             </Button>
           </div>
-          <div className="flex flex-wrap items-center gap-x-4 gap-y-2 border-b px-5 pb-3 text-xs text-muted-foreground">
-            <span>{gt`${{ count: team.agents.length }} available on Home`}</span>
-            {[...states].map((status) => (
-              <span key={status} className={styles["agent-status"]} data-status={status}>
-                {live.filter((m) => m.status === status).length} {labels[status]}
-              </span>
-            ))}
-          </div>
+          {tab !== "map" && (
+            <div className="flex flex-wrap items-center gap-x-4 gap-y-2 border-b px-5 pb-3 text-xs text-muted-foreground">
+              <span>{gt`${{ count: team.agents.length }} available on Home`}</span>
+              {[...states].map((status) => (
+                <span key={status} className={styles["agent-status"]} data-status={status}>
+                  {live.filter((m) => m.status === status).length} {labels[status]}
+                </span>
+              ))}
+            </div>
+          )}
           {tab === "chat" ? (
             <div className="divide-y divide-border">
               <div className="flex items-center gap-2 p-3 text-xs">
@@ -378,9 +459,9 @@ export function AgentDirectory({
             <AgentMap
               board={board}
               error={boardError}
-              members={live}
+              members={swarm.members}
               home={home}
-              actions={controls}
+              actions={inspectAgent}
             />
           ) : (
             <>
@@ -445,7 +526,7 @@ export function AgentDirectory({
                         size="xs"
                         variant="destructive-outline"
                         onClick={() => {
-                          checked.forEach(stop);
+                          confirm(checked.flatMap(running));
                           select([]);
                         }}
                       >
@@ -553,6 +634,195 @@ export function AgentDirectory({
           );
         })}
       </div>
+      {profileName && (
+        <section className="border-b px-5 py-3 text-xs">
+          <div className="mb-2 flex flex-wrap items-center gap-2">
+            <strong>
+              <T>Assignments</T>
+            </strong>
+            {agents.map((m) => (
+              <Button
+                key={m.agent.name}
+                size="xs"
+                variant="outline"
+                onClick={() => team.pause([profileName], !m.agent.paused)}
+              >
+                {m.agent.paused ? gt`Resume` : gt`Pause new tasks`}
+              </Button>
+            ))}
+          </div>
+          <div className="max-h-[50vh] overflow-y-auto">
+            {board.tasks
+              .filter((t) =>
+                t.workers.some(
+                  (w) =>
+                    w.name === profileName && (!t.key.startsWith("peer-") || assignmentLive(w)),
+                ),
+              )
+              .toReversed()
+              .sort(
+                (a, b) =>
+                  Number(b.workers.some((w) => w.name === profileName && assignmentLive(w))) -
+                  Number(a.workers.some((w) => w.name === profileName && assignmentLive(w))),
+              )
+              .map((t) => {
+                const worker = t.workers.find((w) => w.name === profileName)!;
+                const title =
+                  t.title?.split("\n")[0] ||
+                  board.messages.find((m) => m.id === t.root)?.text ||
+                  gt`Home conversation`;
+                const current = assignmentLive(worker);
+                return (
+                  <div key={t.key} className="space-y-2 border-t py-3">
+                    <button
+                      className="block w-full truncate text-start text-sm font-medium hover:underline"
+                      onClick={() => goal(t.root)}
+                    >
+                      {title}
+                    </button>
+                    <div className="flex flex-wrap items-center gap-2 text-muted-foreground">
+                      <PostTime timestamp={t.at} />
+                      <span>{runLabels.state(worker.state)}</span>
+                      <span>{worker.model}</span>
+                      <span>
+                        {runLabels.mode(worker.requestedMode)} →{" "}
+                        {runLabels.mode(worker.resolvedMode)}
+                      </span>
+                    </div>
+                    {worker.reason && (
+                      <p className="text-warning">
+                        {runLabels.reason(worker.reason)} {worker.error}
+                      </p>
+                    )}
+                    <div className="flex flex-wrap gap-1">
+                      <Button size="xs" variant="ghost" onClick={() => goal(t.root)}>
+                        <T>Open goal</T>
+                      </Button>
+                      <Button size="xs" variant="ghost" onClick={() => home(t.root)}>
+                        <T>Open in Home</T>
+                      </Button>
+                      {current ? (
+                        <Button
+                          size="xs"
+                          variant="destructive-outline"
+                          disabled={worker.state === "stopping"}
+                          onClick={() =>
+                            void interrupt(project.environmentId, worker.threadId, worker)
+                          }
+                        >
+                          <T>Stop run</T>
+                        </Button>
+                      ) : (
+                        !t.missingPlan &&
+                        !t.key.startsWith("peer-") && (
+                          <Button
+                            size="xs"
+                            variant="outline"
+                            onClick={() => {
+                              delegate(handoff === t.key ? "" : t.key);
+                              address("");
+                            }}
+                          >
+                            <T>Reassign</T>
+                          </Button>
+                        )
+                      )}
+                    </div>
+                    {handoff === t.key && !current && (
+                      <div className="space-y-2 py-2">
+                        <select
+                          className="rounded-md border bg-background p-1"
+                          aria-label={gt`Reassign`}
+                          value={to}
+                          onChange={(e) => address(e.target.value)}
+                        >
+                          <option value="">{gt`Choose an agent`}</option>
+                          {team.agents
+                            .filter((a) => a.name !== profileName)
+                            .map((a) => (
+                              <option key={a.name}>{a.name}</option>
+                            ))}
+                        </select>
+                        {to && (
+                          <NewTask
+                            key={to}
+                            inline
+                            initialProject={repo}
+                            projects={[project]}
+                            initialText={
+                              "@" +
+                              to +
+                              " " +
+                              gt`Review the shared thread and take over the remaining work from ${{ name: profileName }}.`
+                            }
+                            reply={{
+                              root: t.root,
+                              space,
+                              peers: t.workers,
+                              target: to,
+                              ...(t.repositories ? { repositories: t.repositories } : {}),
+                            }}
+                            assigned={() => delegate("")}
+                          />
+                        )}
+                      </div>
+                    )}
+                  </div>
+                );
+              })}
+          </div>
+        </section>
+      )}
+      <Dialog
+        open={!!stopping.length}
+        onOpenChange={(v) => {
+          if (!v) confirm([]);
+        }}
+      >
+        <DialogPopup className="sm:max-w-lg">
+          <DialogHeader>
+            <DialogTitle>
+              <T>Stop selected</T>
+            </DialogTitle>
+          </DialogHeader>
+          <DialogPanel>
+            {stopping.map((j) => (
+              <div key={j.id} className="flex items-center gap-2 border-b py-2 text-xs">
+                <span className="truncate">
+                  {j.name} · {j.thread?.title ?? board.tasks.find((t) => t.root === j.root)?.title}
+                </span>
+                <Button
+                  size="xs"
+                  variant="destructive-outline"
+                  className="ms-auto"
+                  onClick={() => {
+                    confirm([]);
+                    void interrupt(project.environmentId, j.id, j.worker);
+                  }}
+                >
+                  <T>Stop run</T>
+                </Button>
+              </div>
+            ))}
+          </DialogPanel>
+          <DialogFooter>
+            <Button variant="ghost" onClick={() => confirm([])}>
+              <T>Cancel</T>
+            </Button>
+            {stopping.length > 1 && (
+              <Button
+                variant="destructive"
+                onClick={() => {
+                  for (const j of stopping) void interrupt(project.environmentId, j.id, j.worker);
+                  confirm([]);
+                }}
+              >
+                <T>Stop selected</T> ({stopping.length})
+              </Button>
+            )}
+          </DialogFooter>
+        </DialogPopup>
+      </Dialog>
       {scaling && (
         <ScaleSwarm
           team={team}
@@ -563,7 +833,12 @@ export function AgentDirectory({
         />
       )}
       {edit !== undefined && (
-        <ProfileEditor team={team} profile={edit} close={() => setEdit(undefined)} />
+        <ProfileEditor
+          project={project}
+          team={team}
+          profile={edit}
+          close={() => setEdit(undefined)}
+        />
       )}
     </section>
   );

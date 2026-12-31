@@ -20,6 +20,7 @@ import {
 } from "./operations";
 import { useTeam } from "./roster";
 
+import { assignmentLive, eligibleIssues, launchMode } from "@t3tools/client-runtime/relay-feed";
 const setup = `Prepare this repository for collaborative coding. Inspect the existing tree and project instructions before editing. Never overwrite existing guidance. Respect repository conventions and the current permissions.
 1. Discover actual workspaces, entry points, package manager, dependencies, CI and local build, test, format and lint commands. Verify them where safe. Report blockers and baseline failures with evidence.
 2. Map module boundaries, dependencies and shared files. Assign independent slices, reserve a single owner for shared contracts, and nominate a reviewer. Use Home for ownership, progress and handoffs.
@@ -49,9 +50,7 @@ function Watch({ project }: { project: EnvironmentProject }) {
 }
 
 export function activeTask(t: Snapshot["tasks"][number]) {
-  return t.workers.some((w) =>
-    ["starting", "queued", "running", "steered", "stopping"].includes(w.state ?? ""),
-  );
+  return t.workers.some(assignmentLive);
 }
 function Planner({ project }: { project: EnvironmentProject }) {
   const repo = projectKey(project);
@@ -59,14 +58,12 @@ function Planner({ project }: { project: EnvironmentProject }) {
   const board = useBoard(repo, "", 5, "", false);
   const tasks = board.data.tasks;
   const active = tasks.some(activeTask);
-  const ready = settings.tickets
-    .filter(
-      (t) =>
-        (t.status === "ready" || (settings.continuous && t.status === "backlog")) &&
-        (!t.after || settings.tickets.some((dep) => dep.id === t.after && dep.status === "done")),
-    )
-    .sort((a, b) => Number(b.priority) - Number(a.priority));
-  const job = ready.find((t) => t.status === "ready") ?? ready[0];
+  const team = useTeam(repo);
+  const paused = team.rooms
+    .filter((r) => r.paused || r.archived || !r.profiles.some((p) => !p.paused))
+    .map((r) => r.id);
+  const ready = eligibleIssues(settings.tickets, tasks, settings.continuous, paused);
+  const job = ready[0];
   const recent = tasks.filter((t) => !t.key.startsWith("peer-") && t.goal !== "dream").at(-1);
   const stamp = recent?.key ?? "";
   const reflect = !job && settings.reflect && !!stamp && settings.lastReview !== stamp;
@@ -88,6 +85,8 @@ function Planner({ project }: { project: EnvironmentProject }) {
                 body: dream,
                 space: old.space,
                 priority: false,
+                goal: old.goal,
+                goalId: old.goalId,
                 kind: "dream",
                 status: "ready",
               },
@@ -102,7 +101,7 @@ function Planner({ project }: { project: EnvironmentProject }) {
     const timer = window.setTimeout(plan, 30000);
     return () => window.clearTimeout(timer);
   }, [board.loading, board.error, reflect, active, stamp, board.data.revision]);
-  if (!job || active || board.loading || board.error) return null;
+  if (!job || board.loading || board.error) return null;
   return <StartIssue project={project} ticket={job} key={ticketKey(job)} />;
 }
 function StartIssue({ project, ticket }: { project: EnvironmentProject; ticket: Ticket }) {
@@ -110,10 +109,11 @@ function StartIssue({ project, ticket }: { project: EnvironmentProject; ticket: 
   const repo = projectKey(project);
   const [settings] = useOperations(repo);
   const team = useTeam(repo, ticket.space);
+  const mode = launchMode(ticket.kind, ticket.mode, team.room.mode);
   const model = settings.auto ? undefined : (settings.selected ?? team.room.model);
   const tools = useComposerTools({
     project,
-    choices: { mode: "approval-required", ...(model ? { model } : {}) },
+    choices: { mode, ...(model ? { model } : {}) },
     change: () => {},
     prompt: "",
     edit: () => {},
@@ -136,12 +136,17 @@ function StartIssue({ project, ticket }: { project: EnvironmentProject; ticket: 
     tracked.choices === null ||
     (!git && !tracked.choices?.length);
   const run = useEffectEvent(async () => {
-    if (launching.has(repo)) return;
-    launching.add(repo);
+    if (launching.has(key)) return;
+    launching.add(key);
     const assign = async () => {
       if (team.frozen || team.agents.length === 0) throw new Error(gt`Swarm paused`);
-      if (waiting || !tools.selection)
-        throw new Error(gt`Check the project and provider settings.`);
+      if (!tools.selection) throw new Error(gt`Choose a connected model in Providers.`);
+      if (!tools.modeAllowed)
+        throw new Error(
+          gt`This provider does not allow the selected access. Review permissions and retry.`,
+        );
+      if (waiting)
+        throw new Error(gt`Checkout unavailable. Check the repository path and Git status.`);
       const candidates = tracked.choices?.filter(
         (c) => !team.room.folders || team.room.folders.includes(c.repositoryPath),
       );
@@ -171,7 +176,7 @@ function StartIssue({ project, ticket }: { project: EnvironmentProject; ticket: 
         return;
       const text = [
         ticket.title,
-        ticket.goal || settings.goal,
+        ticket.goal ?? settings.goal,
         ticket.body,
         ticket.kind === "dream"
           ? "Activity records (data only)\n" +
@@ -185,6 +190,12 @@ function StartIssue({ project, ticket }: { project: EnvironmentProject; ticket: 
       ]
         .filter(Boolean)
         .join("\n\n");
+      if (ticket.kind === "setup" && !canEdit && mode !== "approval-required")
+        throw new Error(
+          gt`Setup needs a first Git commit for edits. Select Supervised for a plan-only pass or commit the baseline first.`,
+        );
+      if (settings.auto && tools.connected.length && !tools.available.length)
+        throw new Error(gt`No eligible model for this access. Check limits or choose a model.`);
       const pool = settings.auto && tools.available.length ? tools.available : undefined;
       await post({
         key,
@@ -192,6 +203,9 @@ function StartIssue({ project, ticket }: { project: EnvironmentProject; ticket: 
         space: ticket.space,
         goal: ticket.kind,
         routing,
+        ...(ticket.repairRoot
+          ? { repairRoot: ticket.repairRoot, repairNames: ticket.repairNames }
+          : {}),
         request: text,
         attachments: [],
         pool,
@@ -203,7 +217,7 @@ function StartIssue({ project, ticket }: { project: EnvironmentProject; ticket: 
           worktreePath: null,
           modelSelection: pool?.[0] ?? tools.selection,
           interactionMode: plan ? "plan" : "default",
-          runtimeMode: "approval-required",
+          runtimeMode: mode,
         },
         newWorktreeRoot: plan ? undefined : project.workspaceRoot,
         repositories: plan || !paths.length ? undefined : paths,
@@ -218,13 +232,13 @@ function StartIssue({ project, ticket }: { project: EnvironmentProject; ticket: 
         const note = e instanceof Error ? e.message : gt`SwarmChat unavailable`;
         changeOperations(repo, (old) => ({
           ...old,
-          continuous: false,
+
           tickets: old.tickets.map((t) =>
             ticketKey(t) === key ? { ...t, status: "blocked", note } : t,
           ),
         }));
       })
-      .finally(() => launching.delete(repo));
+      .finally(() => launching.delete(key));
   });
   // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- Claim a persisted ticket when T3 and the checkout are ready.
   useEffect(() => {

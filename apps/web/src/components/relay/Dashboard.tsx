@@ -443,9 +443,12 @@ export function Dashboard(props: Props) {
               <>
                 <Summary project={project} git={git} show={show} refresh={status.refresh} />
                 <SwarmOverview {...props} />
-                <div className="empty:hidden border-b border-border px-2">
+                <details className="border-b border-border px-4 py-2.5 text-xs">
+                  <summary className="cursor-pointer text-muted-foreground">
+                    <T>Machine resources</T>
+                  </summary>
                   <ThreadDetailsMachineLoad environmentId={environmentId} />
-                </div>
+                </details>
                 {git?.isRepo && (
                   <Button
                     variant="ghost"

@@ -5,6 +5,8 @@ import {
   readLocalStorageValue,
   writeLocalStorageValue,
 } from "../../hooks/useLocalStorage";
+import { RuntimeMode } from "@t3tools/contracts/providerPolicy";
+import { issueKey } from "@t3tools/client-runtime/relay-feed";
 const Task = Schema.Struct({
   id: Schema.String,
   title: Schema.String,
@@ -18,10 +20,17 @@ const Task = Schema.Struct({
   source: Schema.optional(Schema.String),
   goal: Schema.optional(Schema.String),
   retry: Schema.optional(Schema.Number),
+  mode: Schema.optional(RuntimeMode),
+  goalId: Schema.optional(Schema.String),
+  evidence: Schema.optional(Schema.String),
+  queuedAt: Schema.optional(Schema.String),
+  repairRoot: Schema.optional(Schema.String),
+  repairNames: Schema.optional(Schema.Array(Schema.String)),
 });
 export type Ticket = typeof Task.Type;
 const Ops = Schema.Struct({
   goal: Schema.String,
+  goalId: Schema.optional(Schema.String),
   continuous: Schema.Boolean,
   reflect: Schema.Boolean,
   space: Schema.String,
@@ -69,5 +78,5 @@ export function changeOperations(repo: string, update: (ops: Operations) => Oper
   writeLocalStorageValue(key(repo), update, empty, Ops);
 }
 export function ticketKey(ticket: Ticket) {
-  return "issue-" + ticket.id + "-" + (ticket.retry ?? 0);
+  return issueKey(ticket);
 }

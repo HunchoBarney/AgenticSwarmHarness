@@ -47,7 +47,9 @@ import {
   writeLocalStorageValue,
 } from "../../hooks/useLocalStorage";
 import { readEnvironmentProviders, useConnectedEnvironmentIds } from "../../state/environments";
-import { readTeam, liveRooms, rememberRoster } from "./roster";
+import { isRuntimeModeAbove } from "@t3tools/contracts/providerPolicy";
+import { squashAtomCommandFailure } from "@t3tools/client-runtime/state/runtime";
+import { advanceRoster, readTeam, liveRooms, rememberRoster } from "./roster";
 import { projectKey } from "./project";
 import { toastManager } from "../ui/toast";
 
@@ -63,6 +65,17 @@ const Worker = Schema.Struct({
   messageId: MessageId,
   model: Schema.optional(Schema.String),
   state: Schema.optional(Schema.String),
+  turnState: Schema.optional(Schema.String),
+  readAt: Schema.optional(Schema.String),
+  lastPost: Schema.optional(Schema.String),
+  reason: Schema.optional(Schema.String),
+  error: Schema.optional(Schema.String),
+  provider: Schema.optional(Schema.String),
+  run: Schema.optional(Schema.String),
+  requestedMode: Schema.optional(RuntimeMode),
+  resolvedMode: Schema.optional(Schema.String),
+  deniedMode: Schema.optional(Schema.String),
+  ownerMessageId: Schema.optional(MessageId),
 });
 export type Worker = typeof Worker.Type;
 const Board = Schema.Struct({
@@ -89,7 +102,7 @@ const Board = Schema.Struct({
         from: Schema.String,
         to: Schema.String,
         at: Schema.String,
-        kind: Schema.Literals(["post", "reply", "mention", "dm"]),
+        kind: Schema.Literals(["post", "reply", "mention", "dm", "transfer"]),
       }),
     ),
   ),
@@ -118,6 +131,7 @@ const Board = Schema.Struct({
       workers: Schema.Array(Worker),
       title: Schema.optional(Schema.String),
       goal: Schema.optional(Schema.String),
+      planId: Schema.optional(Schema.String),
       missingPlan: Schema.optional(Schema.Boolean),
       lead: Schema.optional(Schema.String),
       repositories: Schema.optional(Schema.Array(Schema.String)),
@@ -147,12 +161,16 @@ export async function request(repo: string, op: string, data: object = {}) {
   if (!pipe) throw new Error("SwarmChat unavailable");
   // WKScriptMessageHandlerWithReply takes just the body. It is not Window.postMessage.
   const send = pipe.postMessage.bind(pipe);
-  const spaces = liveRooms(readTeam(repo).rooms).map(({ id, name, agents, parallel }) => ({
-    name,
-    id,
-    agents,
-    parallel,
-  }));
+  const spaces = liveRooms(readTeam(repo).rooms).map(
+    ({ id, name, agents, parallel, draining, limits }) => ({
+      draining,
+      limits,
+      name,
+      id,
+      agents,
+      parallel,
+    }),
+  );
   const raw = await send(JSON.stringify({ repo, agents: spaces[0]!.agents, spaces, op, ...data }));
   const response: unknown = JSON.parse(raw);
   if (typeof response !== "object" || !response || !("value" in response))
@@ -188,9 +206,13 @@ export function useBoard(
   notifications: boolean,
   activity = false,
 ) {
-  const [snapshot, update] = useState<{ repo: string; data: Snapshot; error: boolean } | null>(
-    null,
-  );
+  const scope = JSON.stringify([query, include, limit, notifications, activity]);
+  const [snapshot, update] = useState<{
+    repo: string;
+    data: Snapshot;
+    error: boolean;
+    scope: string;
+  } | null>(null);
   // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- follow the external SwarmChat log, including messages posted by CLI processes.
   useEffect(() => {
     if (!repo || !hasBoard()) return;
@@ -211,18 +233,24 @@ export function useBoard(
           limit,
           notifications,
           drafts: true,
+          live: true,
           activity,
           include: include.split(",").filter(Boolean),
         });
         if (active && raw !== null) {
           const data = decodeBoard(raw);
           revision = data.revision;
-          update({ repo, data, error: false });
+          update({ repo, data, error: false, scope });
         }
       } catch {
         revision = "";
         if (active)
-          update((old) => ({ repo, data: old?.repo === repo ? old.data : empty, error: true }));
+          update((old) => ({
+            repo,
+            data: old?.repo === repo ? old.data : empty,
+            error: true,
+            scope,
+          }));
       }
       busy = false;
       if (again && active) {
@@ -248,9 +276,9 @@ export function useBoard(
       window.removeEventListener("relay-board-event", sync);
       document.removeEventListener("visibilitychange", sync);
     };
-  }, [repo, query, limit, include, notifications, activity]);
+  }, [repo, query, limit, include, notifications, activity, scope]);
   return snapshot?.repo === repo
-    ? { ...snapshot, loading: false }
+    ? { ...snapshot, loading: snapshot.scope !== scope }
     : { data: empty, error: false, loading: !!repo && hasBoard() };
 }
 
@@ -271,23 +299,35 @@ function forget(job: Job) {
   pending((old) => old.filter((j) => j.messageId !== job.messageId));
 }
 const repoOf = (job: Job) => scopedProjectKey(job);
-async function state(job: Job, status: string, ownerMessageId?: MessageId, run?: string) {
+async function state(
+  job: Job,
+  status: string,
+  ownerMessageId?: MessageId,
+  run?: string,
+  errorCategory?: string,
+  error?: string,
+) {
   const shell = readThreadShell(scopeThreadRef(job.environmentId, job.threadId));
   await request(repoOf(job), "state", {
     key: job.key,
     messageId: job.messageId,
     state: status,
     ownerMessageId,
-    receipt:
-      shell?.projectId === job.projectId
+    receipt: {
+      requestedMode: job.requestedMode,
+      errorCategory,
+      error,
+      ...(shell?.projectId === job.projectId
         ? {
             run,
+            resolvedMode: shell.runtimeMode,
             provider: shell.modelSelection.instanceId,
             model: shell.modelSelection.model,
             branch: shell.branch,
             worktree: shell.worktreePath,
           }
-        : undefined,
+        : {}),
+    },
   });
   refresh(repoOf(job));
 }
@@ -296,6 +336,7 @@ function Reporter({ job }: { job: Job }) {
   const data = useThreadProjection(scopeThreadRef(job.environmentId, job.threadId))?.projection;
   const [revision, retry] = useState(0);
   const sent = useRef(new Set<MessageId>());
+  const traced = useRef(new Map<string, string>());
   const interrupt = useOrchestrationCommand(threadEnvironment.interruptTurn, {
     reportFailure: false,
   });
@@ -321,8 +362,10 @@ function Reporter({ job }: { job: Job }) {
           environmentId: job.environmentId,
           input: { threadId: job.threadId, runId: target.id },
         }).then((result) => {
-          if (result._tag === "Failure")
+          if (result._tag === "Failure") {
+            stopping.current = false;
             toastManager.add({ type: "error", title: gt`Could not stop this agent.` });
+          }
         });
       }
       if (job.state === "withdrawn") {
@@ -349,7 +392,10 @@ function Reporter({ job }: { job: Job }) {
     const done =
       !!run.completedAt ||
       ["failed", "interrupted", "cancelled", "rolled_back", "completed"].includes(run.status);
-    if (!reports.length && !done) return;
+    const events = relayTrace(data, run.id).filter(
+      ({ evidence: e }) => traced.current.get(e.item) !== e.status,
+    );
+    if (!reports.length && !events.length && !done) return;
     const publish = async () => {
       forwarding.add(job.messageId);
       try {
@@ -362,15 +408,25 @@ function Reporter({ job }: { job: Job }) {
           });
           sent.current.add(m.id);
         }
+        for (let i = 0; i < events.length; i += 100) {
+          const batch = events.slice(i, i + 100);
+          await request(repoOf(job), "trace", {
+            key: job.key,
+            messageId: job.messageId,
+            events: batch,
+          });
+          for (const { evidence: e } of batch) traced.current.set(e.item, e.status);
+        }
         if (done) {
-          const events = relayTrace(data, run.id);
-          for (let i = 0; i < events.length; i += 100)
-            await request(repoOf(job), "trace", {
-              key: job.key,
-              messageId: job.messageId,
-              events: events.slice(i, i + 100),
-            });
-          await state(job, run.status, undefined, run.id);
+          const denied = data.turnItems.some(
+            (i) =>
+              i.runId === run.id &&
+              i.type === "command_execution" &&
+              /swarmchat["']?\s+(home|brief)\b/i.test(i.input) &&
+              i.exitCode &&
+              /permission denied|operation not permitted|sandbox denied/i.test(i.output ?? ""),
+          );
+          await state(job, run.status, undefined, run.id, denied ? "read_denied" : undefined);
           forget(job);
         }
         refresh(repoOf(job));
@@ -651,9 +707,6 @@ export function BoardReporters() {
 }
 const cancelled = new Set<MessageId>();
 const sending = new Set<MessageId>();
-export function isStarting(w: Worker) {
-  return w.state === "queued" || w.state === "starting" || sending.has(w.messageId);
-}
 export function isActive(t: EnvironmentThreadShell) {
   return (
     feedStatus(t) === "working" || (feedStatus(t) === "needs-you" && !t.latestRun?.completedAt)
@@ -677,18 +730,36 @@ export function useInterrupt() {
         await Promise.all(
           repo
             .filter((k) => parseScopedProjectKey(k)?.environmentId === environmentId)
-            .map((k) => stopBoard(k, { threadId })),
+            .map((k) => stopBoard(k, { threadId, messageId: job.messageId })),
         );
       return;
     }
     if (job && sending.has(job.messageId)) cancelled.add(job.messageId);
+    if (job && !boardStopped && !readThreadShell(scopeThreadRef(environmentId, threadId))) {
+      const repos = readLocalStorageValue(reposKey, [], Repos);
+      await Promise.all(
+        repos
+          .filter((k) => parseScopedProjectKey(k)?.environmentId === environmentId)
+          .map((k) => stopBoard(k, { threadId, messageId: job.messageId })),
+      );
+    }
     const t = readThreadShell(scopeThreadRef(environmentId, threadId));
     // A successful dispatch can precede the first shell snapshot.
     if (job && t && !boardStopped) {
       const repo = scopedProjectKey({ environmentId, projectId: t.projectId });
-      await stopBoard(repo, { threadId }).catch(() => {
+      await stopBoard(repo, { threadId, messageId: job.messageId }).catch(() => {
         toastManager.add({ type: "error", title: gt`SwarmChat unavailable` });
       });
+    }
+    if (job && !dispatched) {
+      pending((rows) =>
+        rows.map((row) =>
+          row.messageId === job.messageId || row.messageId === job.ownerMessageId
+            ? { ...row, state: "stopping" }
+            : row,
+        ),
+      );
+      return;
     }
     if ((!t || !isActive(t)) && !(job && cancelled.has(job.messageId))) return;
     if (job && sending.has(job.messageId) && !t && !dispatched) return;
@@ -705,14 +776,14 @@ export function useInterrupt() {
 }
 export async function stopBoard(
   repo: string,
-  target: { root?: string; threadId?: ThreadId; space?: string },
+  target: { root?: string; threadId?: ThreadId; messageId?: MessageId; space?: string },
 ) {
   if (!hasBoard()) return;
   if (!target.root && !target.threadId)
     changeOperations(repo, (old) => ({
       ...old,
-      continuous: false,
-      reflect: false,
+      continuous: target.space === undefined ? false : old.continuous,
+      reflect: target.space === undefined ? false : old.reflect,
       tickets: old.tickets.map((t) =>
         t.status === "ready" && (target.space === undefined || t.space === target.space)
           ? { ...t, status: "backlog" }
@@ -730,6 +801,7 @@ export type BoardReply = {
   space?: string;
   repositories?: readonly string[];
   keepSettings?: boolean;
+  commentOnly?: boolean;
 };
 export async function postComment(repo: string, text: string, reply?: BoardReply, space = "") {
   await request(repo, "post", {
@@ -749,6 +821,8 @@ type Launch = {
   goal?: string;
   localOnly?: boolean;
   routing?: string;
+  repairRoot?: string;
+  repairNames?: readonly string[] | undefined;
   project: EnvironmentProject;
   size?: number;
   space?: string;
@@ -774,6 +848,8 @@ export function usePostBoard() {
     goal,
     localOnly,
     routing,
+    repairRoot,
+    repairNames,
     space = "",
     sharedPlan,
     repositories,
@@ -800,17 +876,22 @@ export function usePostBoard() {
     }
     const { environmentId, id: projectId } = project;
     const previous = extend?.workers.map((w) => w.name) ?? [];
-    const invited = extend
-      ? [...new Set([...previous, ...team.agents.map((a) => a.name)])].slice(0, size)
-      : boardRecipients(
-          routing ?? text,
-          team.agents,
-          size ?? team.taskSize,
-          team.lead,
-          reply?.peers.map((p) => p.name),
-          sid ? swarmHandle(team.room.name) : undefined,
-        );
-    const lead = extend?.lead ?? boardLead(invited, team.lead);
+    if (repairNames?.some((name) => !team.agents.some((a) => a.name === name)))
+      throw new Error(gt`Enable this agent or choose an available agent in Agents.`);
+    const invited = repairNames?.length
+      ? [...repairNames]
+      : extend
+        ? [...new Set([...previous, ...team.agents.map((a) => a.name)])].slice(0, size)
+        : boardRecipients(
+            routing ?? text,
+            team.agents,
+            size ?? team.taskSize,
+            team.lead,
+            reply?.peers.map((p) => p.name),
+            sid ? swarmHandle(team.room.name) : undefined,
+            team.cursor,
+          );
+    const lead = extend?.lead ?? boardLead(invited, repairNames?.[0] ?? team.lead);
     if (extend && (invited.length <= previous.length || !extend.lead))
       throw new Error(gt`No additional agents available.`);
     watch(repo);
@@ -875,7 +956,14 @@ export function usePostBoard() {
       const existing = previousThreads.has(job.name)
         ? readThreadShell(scopeThreadRef(environmentId, job.threadId))
         : null;
-      const selection = existing && reply?.keepSettings ? existing.modelSelection : models[index]!;
+      const agent = team.agents.find((a) => a.name === job.name);
+      const pinned = agent?.model;
+      const selection =
+        pinned ?? (existing && reply?.keepSettings ? existing.modelSelection : models[index]!);
+      const requestedMode =
+        agent?.mode && isRuntimeModeAbove(checkout.runtimeMode, agent.mode)
+          ? agent.mode
+          : checkout.runtimeMode;
       return {
         name: job.name,
         messageId: job.messageId,
@@ -883,6 +971,9 @@ export function usePostBoard() {
         state: job.state,
         model: selection.model,
         choice: selection,
+        requestedMode,
+        pinned: !!pinned,
+        provider: selection.instanceId,
         resume: !!existing,
         machine: machines[index % machines.length],
       };
@@ -896,11 +987,12 @@ export function usePostBoard() {
         repositories,
         goal,
         workers: entries,
-        root: reply?.root,
+        root: reply?.root ?? repairRoot,
         parent: reply?.parent,
         text: text.trim(),
         launch: {
           workspace: project.workspaceRoot,
+          requireRead: true,
           invite: invited,
           lead,
           checkout,
@@ -915,6 +1007,15 @@ export function usePostBoard() {
         },
       }),
     );
+    if (
+      !reply &&
+      !extend &&
+      !repairRoot &&
+      !routing?.includes("@") &&
+      !text.includes("@") &&
+      team.agents.length > invited.length
+    )
+      advanceRoster(repo, sid, Math.max(1, invited.length - Number(!!team.lead)));
     refresh(repo);
     return address;
   };
@@ -933,6 +1034,7 @@ const decodeQueued = Schema.decodeUnknownSync(
       Schema.Struct({
         ...Worker.fields,
         choice: ModelSelection,
+        pinned: Schema.optional(Schema.Boolean),
         resume: Schema.Boolean,
         machine: Schema.optional(machine),
       }),
@@ -969,16 +1071,19 @@ function QueuePump({ project }: { project: EnvironmentProject }) {
   const { environmentId, id: projectId } = project;
   const start = useOrchestrationCommand(startComposerTurn, { reportFailure: false });
   const interrupt = useInterrupt();
+  const deferred = useRef(new Map<string, number>());
   const poll = useEffectEvent(async () => {
-    const raw = await request(repo, "queued", { exclude: [...sending] });
-    if (!raw) return false;
+    for (const [id, at] of deferred.current) if (at <= Date.now()) deferred.current.delete(id);
+    const raw = await request(repo, "queued", {
+      exclude: [...sending, ...deferred.current.keys()],
+    });
+    if (!raw) return deferred.current.size > 0;
     if (raw === "waiting") return true;
     const info = decodeQueued(raw);
     const { launch, key, workers } = info;
     const team = readTeam(repo, info.space);
     if (team.frozen) return false;
-    const providers = readEnvironmentProviders(environmentId);
-    if (!providers?.length) return true;
+    const providers = readEnvironmentProviders(environmentId) ?? [];
     const available = launch.mixed?.filter((m) =>
       providers.some(
         (p) =>
@@ -987,11 +1092,42 @@ function QueuePump({ project }: { project: EnvironmentProject }) {
           subscriptionReady(p, m.model, Date.now()),
       ),
     );
-    if (launch.mixed?.length && !workers.some((w) => w.resume) && !available?.length) return true;
+    const ready = [];
+    for (const w of workers) {
+      const canMix = !!launch.mixed?.length && !w.resume && !w.pinned;
+      const provider = providers.find((p) => p.instanceId === w.choice.instanceId);
+      const mode = w.requestedMode ?? launch.checkout.runtimeMode;
+      const reason = !providers.length
+        ? "no_provider"
+        : canMix
+          ? !available?.length
+            ? "no_model"
+            : undefined
+          : !provider?.enabled ||
+              provider.auth.status === "unauthenticated" ||
+              provider.status === "error"
+            ? "no_provider"
+            : !provider.models.some((m) => m.slug === w.choice.model || m.isCustom)
+              ? "no_model"
+              : provider.supportedRuntimeModes?.length &&
+                  !provider.supportedRuntimeModes.includes(mode)
+                ? "permission"
+                : undefined;
+      if (!reason) {
+        ready.push(w);
+        continue;
+      }
+      deferred.current.set(w.messageId, Date.now() + 15000);
+      if (w.reason !== reason) {
+        await request(repo, "wait", { key, messageId: w.messageId, reason });
+        refresh(repo);
+      }
+    }
+    if (!ready.length) return true;
     const admissions = decodeAdmissions(
       await request(repo, "admit", {
         key,
-        pending: workers.map((w) => w.messageId),
+        pending: ready.map((w) => w.messageId),
         cancelled: workers.filter((w) => cancelled.has(w.messageId)).map((w) => w.messageId),
         parallel: team.parallel,
       }),
@@ -1025,20 +1161,17 @@ function QueuePump({ project }: { project: EnvironmentProject }) {
         )
           throw new Error("Assignment no longer valid");
         let choice = w.choice;
-        if (available && !w.resume) {
+        if (available && !w.resume && !w.pinned) {
           const next = available.find((m) => m.instanceId === choice.instanceId) ?? available[0];
           if (!next) throw new Error("No signed-in model");
           choice = next;
         }
-        const checkout =
-          previous && launch.keep
-            ? previous
-            : {
-                ...(previous ?? launch.checkout),
-                modelSelection: choice,
-                runtimeMode: launch.checkout.runtimeMode,
-                interactionMode: launch.checkout.interactionMode,
-              };
+        const checkout = {
+          ...(previous ?? launch.checkout),
+          modelSelection: choice,
+          runtimeMode: w.requestedMode ?? launch.checkout.runtimeMode,
+          interactionMode: launch.checkout.interactionMode,
+        };
         const input = discussionTurn({
           room: { speaker: name, remaining: 0, queue: [], open: true },
           request: launch.text,
@@ -1051,7 +1184,7 @@ function QueuePump({ project }: { project: EnvironmentProject }) {
           resume: w.resume,
           newWorktreeRoot: launch.isolated && !w.resume ? launch.workspace : undefined,
           repositories: launch.repositories,
-          project: { ...team, memory: launch.memory },
+          project: { ...team, agents: team.roster, memory: launch.memory },
           board: {
             joining: launch.joining,
             root: info.root,
@@ -1074,22 +1207,37 @@ function QueuePump({ project }: { project: EnvironmentProject }) {
           environmentId,
           input: w.resume ? { ...input, dispatchMode: "auto" } : input,
         });
-        if (result._tag === "Failure") throw new Error("T3 declined the assignment");
+        if (result._tag === "Failure") throw squashAtomCommandFailure(result);
         remember(job);
         await request(repo, "state", {
           key,
           messageId,
           state: "running",
+          receipt: {
+            requestedMode: checkout.runtimeMode,
+            provider: checkout.modelSelection.instanceId,
+          },
           model: checkout.modelSelection.model,
         }).catch(() => refresh(repo));
-        if (cancelled.has(messageId)) await interrupt(environmentId, threadId, job, true);
+        if (cancelled.has(messageId)) await interrupt(environmentId, threadId, job);
       }
       void dispatch()
-        .catch(async () => {
-          await state(job, "failed").catch(() => {});
+        .catch(async (error: unknown) => {
+          const cause = error instanceof Error ? error.message : gt`T3 declined the assignment.`;
+          const category = /permission|runtime.mode|access denied/i.test(cause)
+            ? "permission"
+            : /worktree|checkout|git |no longer valid/i.test(cause)
+              ? "missing_checkout"
+              : "dispatch";
+          const detail = cause
+            .split("\n")[0]!
+            .replace(/(?:bearer\s+|(?:token|key|secret|password)[=:]\s*)\S+/gi, "[redacted]")
+            .slice(0, 190);
+          await state(job, "failed", undefined, undefined, category, detail).catch(() => {});
           toastManager.add({
             type: "error",
-            title: gt`Could not start ${{ name }}. Check your provider.`,
+            title: gt`Could not start ${{ name }}.`,
+            description: detail,
           });
         })
         .finally(() => {
@@ -1140,6 +1288,26 @@ const decodeReview = Schema.decodeUnknownSync(
   Schema.Struct({
     ready: Schema.Boolean,
     applied: Schema.optional(Schema.Boolean),
+    historical: Schema.optional(Schema.Boolean),
+    previous: Schema.optional(Schema.String),
+    next: Schema.optional(Schema.String),
+    canUndo: Schema.optional(Schema.Boolean),
+    reverted: Schema.optional(Schema.String),
+    override: Schema.optional(Schema.Boolean),
+    folder: Schema.optional(Schema.String),
+    verifier: Schema.optional(Schema.String),
+    tests: Schema.optional(
+      Schema.Struct({
+        status: Schema.Literals(["untested", "pass", "fail"]),
+        pending: Schema.optional(Schema.Boolean),
+        id: Schema.optional(Schema.String),
+        commit: Schema.optional(Schema.String),
+        command: Schema.optional(Schema.String),
+        at: Schema.optional(Schema.String),
+        exit: Schema.optional(Schema.Number),
+        reason: Schema.optional(Schema.String),
+      }),
+    ),
     undone: Schema.optional(Schema.Boolean),
     commit: Schema.optional(Schema.String),
     error: Schema.optional(Schema.String),
@@ -1156,6 +1324,7 @@ export async function reviewChanges(
   op: "review" | "apply" | "undo",
   commit?: string,
   repository?: { path: string; paths: readonly string[] },
+  options?: { historyCommit?: string | undefined; override?: boolean; testId?: string | null },
 ) {
   return decodeReview(
     await request(projectKey(project), op, {
@@ -1163,6 +1332,7 @@ export async function reviewChanges(
       projectRoot: project.workspaceRoot,
       root,
       commit,
+      ...options,
       paths: repository?.paths ?? threads.flatMap((t) => (t.worktreePath ? [t.worktreePath] : [])),
     }),
   );

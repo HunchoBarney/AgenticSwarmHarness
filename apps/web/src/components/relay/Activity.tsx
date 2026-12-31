@@ -1,4 +1,4 @@
-import { useEffect, useState } from "react";
+import { type ReactNode, useEffect, useState } from "react";
 import { useGT, T } from "gt-react";
 import * as Schema from "effect/Schema";
 import {
@@ -18,6 +18,7 @@ import { request } from "./Swarm";
 import { useOperations } from "./operations";
 import { useTeam } from "./roster";
 import { Avatar } from "./Identity";
+import { useRunLabels } from "./RunLabels";
 
 const Receipt = Schema.Struct({
   count: Schema.Number,
@@ -46,6 +47,180 @@ type Props = {
   space: string;
   revision: string;
 };
+type Entry = (typeof Receipt.Type)["entries"][number];
+const access = {
+  requestedMode: Schema.optional(Schema.NullOr(Schema.String)),
+  resolvedMode: Schema.optional(Schema.String),
+  deniedMode: Schema.optional(Schema.String),
+  errorCategory: Schema.optional(Schema.String),
+};
+const isAttempt = Schema.is(
+  Schema.Struct({
+    ...access,
+    attempt: Schema.String,
+    reason: Schema.optional(Schema.String),
+    receipt: Schema.optional(Schema.NullOr(Schema.Struct(access))),
+  }),
+);
+const isCommand = Schema.is(
+  Schema.Struct({
+    commit: Schema.optional(Schema.String),
+    status: Schema.optional(Schema.String),
+    exit: Schema.optional(Schema.Number),
+    reason: Schema.optional(Schema.String),
+    provider: Schema.optional(Schema.String),
+    sandbox: Schema.optional(Schema.String),
+    remoteStop: Schema.optional(Schema.String),
+    dirty: Schema.optional(Schema.Array(Schema.String)),
+    dirtyCount: Schema.optional(Schema.Number),
+    excluded: Schema.optional(Schema.Array(Schema.String)),
+    excludedCount: Schema.optional(Schema.Number),
+  }),
+);
+
+function Evidence({ entry }: { entry: Entry }) {
+  const gt = useGT();
+  const labels = useRunLabels();
+  const data = entry.evidence;
+  const raw = <pre className="whitespace-pre-wrap break-all">{JSON.stringify(entry, null, 2)}</pre>;
+  let summary;
+  if (isAttempt(data)) {
+    const requested = data.requestedMode ?? data.receipt?.requestedMode;
+    const resolved = data.resolvedMode ?? data.receipt?.resolvedMode;
+    const denied = data.deniedMode ?? data.receipt?.deniedMode;
+    const category = data.errorCategory ?? data.receipt?.errorCategory ?? data.reason;
+    summary = (
+      <>
+        <p>
+          <T>Attempt</T> · <code>{data.attempt}</code>
+        </p>
+        <div className="flex flex-wrap gap-x-4 gap-y-1">
+          <span>
+            <T>Requested</T> · {labels.mode(requested ?? undefined)}
+          </span>
+          <span>
+            <T>Resolved by T3</T> · {labels.mode(resolved)}
+          </span>
+          {denied && (
+            <span className="text-destructive">
+              <T>Denied</T> · {labels.mode(denied)}
+            </span>
+          )}
+        </div>
+        {category && (
+          <p>
+            {labels.reason(category)} · <code>{category}</code>
+          </p>
+        )}
+      </>
+    );
+  } else if (
+    ["remote start", "remote exit", "test start", "test exit"].includes(entry.action) &&
+    isCommand(data)
+  ) {
+    const finished = entry.action.endsWith("exit") && data.commit && data.exit !== undefined;
+    summary = (
+      <>
+        <div className="flex flex-wrap items-center gap-2">
+          {finished && data.status === "pass" && data.exit === 0 ? (
+            <strong className="text-success">
+              <T>Command passed</T>
+            </strong>
+          ) : finished && data.status === "fail" ? (
+            <strong className="text-destructive">
+              <T>Command failed</T>
+            </strong>
+          ) : (
+            <strong>
+              <T>Untested</T>
+            </strong>
+          )}
+          {data.exit !== undefined && gt`Exit ${{ code: data.exit }}`}
+          {data.provider && (
+            <code>
+              {data.provider} · {data.sandbox}
+            </code>
+          )}
+        </div>
+        {data.commit && (
+          <p>
+            <T>Source commit</T> · <code className="select-all">{data.commit}</code>
+          </p>
+        )}
+        {data.dirtyCount !== undefined && (
+          <p>
+            {gt`Upload blocked by local changes (${{ count: data.dirtyCount }})`} ·{" "}
+            <code>{data.dirty?.join(", ")}</code>
+          </p>
+        )}
+        {data.excludedCount !== undefined && (
+          <p>
+            {gt`Excluded paths (${{ count: data.excludedCount }})`}{" "}
+            <code>{data.excluded?.join(", ")}</code>
+          </p>
+        )}
+        {((data.dirtyCount ?? 0) > 32 || (data.excludedCount ?? 0) > 32) && (
+          <T>Showing the first 32 paths.</T>
+        )}
+        {data.reason && <p>{data.reason}</p>}
+        {data.remoteStop && (
+          <p>
+            <T>Remote stop</T> · {data.remoteStop}
+          </p>
+        )}
+      </>
+    );
+  }
+  if (!summary) return raw;
+  return (
+    <div className="space-y-1 break-all">
+      {summary}
+      <details>
+        <summary className="cursor-pointer text-muted-foreground">
+          <T>Full receipt</T>
+        </summary>
+        {raw}
+      </details>
+    </div>
+  );
+}
+
+function ActivityRow({
+  entry,
+  children,
+  home,
+  open,
+}: Pick<Props, "home" | "open"> & { entry: Entry; children: ReactNode }) {
+  const [expanded, expand] = useState(false);
+  return (
+    <details
+      className="border-t py-2 text-xs"
+      onToggle={(event) => expand(event.currentTarget.open)}
+    >
+      {children}
+      {expanded && (
+        <div className="mt-2 space-y-2 rounded-md bg-muted/50 p-3">
+          <Evidence entry={entry} />
+          <div className="flex flex-wrap gap-2">
+            {entry.root && (
+              <Button variant="outline" size="xs" onClick={() => home(entry.root)}>
+                <T>Home</T>
+                <ArrowUpRight />
+              </Button>
+            )}
+            {entry.thread && (
+              <Button variant="outline" size="xs" onClick={() => open(ThreadId.make(entry.thread))}>
+                <T>Side thread</T>
+                <ArrowUpRight />
+              </Button>
+            )}
+          </div>
+        </div>
+      )}
+    </details>
+  );
+}
+
 export function Activity({ repo, home, open, space, revision }: Props) {
   const gt = useGT();
   const team = useTeam(repo, space);
@@ -117,7 +292,7 @@ export function Activity({ repo, home, open, space, revision }: Props) {
           (receipt.valid ? (
             <span className="flex items-center gap-1 text-xs text-success">
               <ShieldCheck size={15} />
-              {gt`${{ count: receipt.count }} records verified`}
+              {gt`${{ count: receipt.count }} records · chain intact`}
             </span>
           ) : (
             <strong className="text-destructive">
@@ -144,7 +319,7 @@ export function Activity({ repo, home, open, space, revision }: Props) {
             {entries.map((e) => {
               const actor = team.history.find((a) => a.handle === e.actor.toLowerCase());
               return (
-                <details className="border-t py-2 text-xs" key={e.seq}>
+                <ActivityRow key={e.seq} entry={e} home={home} open={open}>
                   <summary className="flex cursor-pointer items-center gap-2">
                     <time
                       className="w-16 shrink-0 text-muted-foreground tabular-nums"
@@ -164,28 +339,7 @@ export function Activity({ repo, home, open, space, revision }: Props) {
                     <span className="truncate text-muted-foreground">{e.detail}</span>
                     <code className="ms-auto text-muted-foreground">{e.digest.slice(0, 8)}</code>
                   </summary>
-                  <div className="mt-2 rounded-md bg-muted/50 p-3">
-                    <pre className="whitespace-pre-wrap break-all">
-                      {JSON.stringify(e, null, 2)}
-                    </pre>
-                    {e.root && (
-                      <Button variant="outline" size="xs" onClick={() => home(e.root)}>
-                        <T>Home</T>
-                        <ArrowUpRight />
-                      </Button>
-                    )}
-                    {e.thread && (
-                      <Button
-                        variant="outline"
-                        size="xs"
-                        onClick={() => open(ThreadId.make(e.thread))}
-                      >
-                        <T>Side thread</T>
-                        <ArrowUpRight />
-                      </Button>
-                    )}
-                  </div>
-                </details>
+                </ActivityRow>
               );
             })}
             {!entries.length && (
@@ -227,7 +381,7 @@ export function Compute({ repo }: { repo: string }) {
     set("");
     try {
       const result = await request(repo, "probe", { provider, sandbox });
-      if (result === "available") {
+      if (result === "metadata") {
         save((old) => ({ ...old, machines: [...old.machines, { provider, sandbox }] }));
         type("");
       } else
@@ -260,6 +414,9 @@ export function Compute({ repo }: { repo: string }) {
           <Cloud size={18} />
           {m.provider === "boat" ? gt`Boat` : gt`Daytona`}
           <code className="truncate text-xs">{m.sandbox}</code>
+          <span className="text-xs text-muted-foreground">
+            <T>Metadata only</T>
+          </span>
           <Button
             className="ms-auto"
             variant="ghost"
@@ -273,9 +430,15 @@ export function Compute({ repo }: { repo: string }) {
       ))}
       <p className="text-xs leading-relaxed text-muted-foreground">
         <T>
-          Connect a running sandbox with its signed-in CLI. Agents on new coding tasks can upload
-          committed files and run verification commands there. Machines are shared in rotation.
-          Model sessions and edits stay on your Mac. Cloud charges may apply.
+          Connecting checks sandbox metadata only. Agents can run commands on these machines in
+          rotation. Cloud charges may apply. The runner requires a clean checkout and uploads a Git
+          archive without links or common credential files.
+        </T>
+      </p>
+      <p className="text-xs leading-relaxed text-muted-foreground">
+        <T>
+          Check Activity for the commit, excluded paths and command result. A local stop can leave
+          remote processes running. Confirm they stopped in the sandbox.
         </T>
       </p>
       <div className="flex flex-wrap items-center gap-2">
@@ -305,7 +468,7 @@ export function Compute({ repo }: { repo: string }) {
         />
         <Button size="sm" disabled={checking || !valid} onClick={() => void connect()}>
           <Check />
-          <T>Verify and connect</T>
+          <T>Check ID and connect</T>
         </Button>
       </div>
       {status && (

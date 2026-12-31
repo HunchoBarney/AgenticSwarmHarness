@@ -40,9 +40,10 @@ def check_integration():
         assert "+one change" in preview["patch"] and not preview["truncated"]
         assert git(project, "rev-parse", "HEAD") == initial
         (project / "base").write_text("unstaged")
-        assert not call("apply", commit=preview["commit"], **inputs)["ready"]
+        assert not call("apply", override=True, commit=preview["commit"], **inputs)["ready"]
         (project / "base").write_text("initial\n")
-        assert call("apply", commit=preview["commit"], **inputs)["ready"]
+        assert not call("apply", commit=preview["commit"], **inputs)["ready"]
+        assert call("apply", override=True, commit=preview["commit"], **inputs)["ready"]
         assert (project / "Maya").exists() and (project / "Rowan").exists()
         assert call("undo", commit=preview["commit"], **inputs)["ready"]
         assert git(project,"diff",initial,"HEAD") == ""
@@ -230,6 +231,18 @@ def check_rooms():
     assert next(task for task in view["tasks"] if task["key"]=="task-a")["repositories"]==["/repos/web","/repos/api"]
     assert not call("read", repo="different-project", spaces=spaces)["messages"]
     assert not any(m["root"]==two["root"] for m in board("read",query="checkout",limit=1)["messages"] if m["space"]==engineering)
+    if round_number == 2:
+        for message in ("one", "two"):
+            board("state", key="task-a", messageId=message, state="interrupted")
+        for key, space, name in (("parked", engineering, "Aria"), ("ready", research, "Jade")):
+            board("post", key=key, space=space, text=key, launch={"workspace": "multi"},
+                  workers=[dict(name=name, threadId=key, messageId=key, state="queued")])
+        spaces[1]["agents"] = []
+        assert board("queued")["key"] == "ready"
+        board("stop", threadId="ready", messageId="ready")
+        assert not board("queued")
+        spaces[1]["agents"] = ["Aria"]
+        assert board("queued")["key"] == "parked"
     print("PASS project and swarm isolation, aggregate, reply, stop, saved repositories and history")
 
 
@@ -244,7 +257,7 @@ def check_operations():
         original = board("post",key="issue",text="Two providers",workers=[
             dict(workers[0],state="running",model="one"),
             dict(workers[1],state="queued",model="two",choice={"model":"two"})],launch=payload)
-        active = board("post",key="target",text="Please review",space=side,workers=[
+        board("post",key="target",text="Please review",space=side,workers=[
             dict(name="Iris",threadId="test",messageId="other",state="running")])
         directory=Path(home)/"Library/Application Support/Relay/SwarmChat"/original["folder"]
         def cli(*args):
@@ -260,10 +273,19 @@ def check_operations():
             "evidence":{"run":"run1","item":"item1"}}])
         board("trace",**args)
         board("trace",**args)
+        for status in ("running", "running", "completed", "completed", "running"):
+            board("trace", key="issue", messageId="message-Maya", events=[{
+                "action": "command_execution", "detail": "git",
+                "evidence": {"run": "run1", "item": "item2", "status": status}}])
+        events = [e["evidence"] for e in board("audit")["entries"] if e["action"] == "command_execution"]
+        assert [e["status"] for e in events] == ["running", "completed"]
+        assert all(e["attempt"] == "issue" for e in events)
         board("post",key="cancel",text="cancel me",launch=payload,workers=[dict(workers[0],threadId="cancel",messageId="cancel",state="queued")])
         board("stop",threadId="cancel")
-    data=board("read",drafts=True)
+    data=board("read",drafts=True,activity=True)
     assert sum(m["space"]==side and "Check the release" in m["text"] for m in data["messages"])==1
+    transfer, = [e for e in data["activity"] if e["kind"] == "transfer"]
+    assert transfer["from"] == "Maya" and transfer["to"] == "@review_team"
     assert len(data["drafts"])==2
     item=board("queued")
     assert item["launch"]==payload and item["workers"][0]["choice"]["model"]=="two"
@@ -280,6 +302,187 @@ def check_operations():
             db.execute("UPDATE ledger SET data=replace(data,'README.md','altered') WHERE data LIKE '%README.md%'")
         assert not board("audit",after=0,limit=1)["valid"]
         print("PASS share delivery, draft isolation, queue restore, cancellation and ledger verification")
+
+
+def check_handoffs():
+    import socket
+    import sqlite3
+
+    def board(op, **params):
+        return call(op, repo="handoffs", **params)
+
+    def launch(key, count=4, root=None):
+        return board("post", key=key, root=root, text="Request " + key, goal="setup",
+                     lead=members[0] if count > 1 else None,
+                     launch={"requireRead": True, "checkout": {"runtimeMode": "full-access"}},
+                     workers=[dict(w, state="queued", threadId=key + w["name"],
+                                   messageId=key + w["name"]) for w in workers[:count]])
+
+    def task(key, **params):
+        return next(t for t in board("read", **params)["tasks"] if t["key"] == key)
+
+    def admit(key, **params):
+        return board("admit", key=key, cancelled=[], parallel=4,
+                     pending=[key + name for name in members[:4]], **params)
+
+    def finish(key, name="Maya", status="completed", **receipt):
+        board("state", key=key, messageId=key + name, state=status, receipt=receipt)
+
+    def blocked(key):
+        t = task(key)
+        lead, *peers = t["workers"]
+        assert t["missingPlan"] and not t.get("planId")
+        assert len(peers) == 3 and all(w["state"] == "never_started" for w in peers)
+        assert all(w["reason"] == "missing_plan" and "turnState" not in w for w in peers)
+        return lead
+
+    if round_number == 2:
+        assert blocked("denied")["reason"] == "read_denied"
+        assert blocked("legacy")["state"] == "blocked"
+        assert task("legacy-steer")["workers"][0]["state"] == "completed"
+        assert not board("recover")
+        assert not board("queued", agents=[])
+        assert board("queued")["key"] == "paused"
+        assert admit("paused") == {"pausedMaya": "starting"}
+        board("stop", threadId="pausedMaya", messageId="pausedMaya")
+        assert board("recover")[0]["state"] == "stopping"
+        finish("paused", status="interrupted")
+        assert blocked("paused")["turnState"] == "interrupted"
+        assert not board("queued") and not board("recover")
+        print("PASS read gate, denied/late plan, never-started peers, per-run stop, steer recovery and pause")
+        return
+
+    first = launch("denied")
+    folder = Path(home) / "Library/Application Support/Relay/SwarmChat" / first["folder"]
+    def cli(name, *args, reject=False):
+        result = subprocess.run([str(folder / name.lower() / "swarmchat"), *args],
+                                env=env, capture_output=True, text=True, timeout=15)
+        assert (result.returncode != 0) == reject, result.stderr
+        return result.stdout
+
+    assert [w["name"] for w in board("queued")["workers"]] == ["Maya"]
+    assert admit("denied") == {"deniedMaya": "starting"}
+    assert not admit("denied").get("deniedRowan")
+    assert board("queued") == "waiting"
+    # Reporting the failure is not a successful read, even with a normal provider finish.
+    board("update", key="denied", messageId="deniedMaya", source="provider-denied",
+          text="I could not connect to SwarmChat.")
+    finish("denied", run="run-1", provider="codex", resolvedMode="approval-required",
+           errorCategory="read_denied", error="Local access denied.")
+    lead = blocked("denied")
+    assert any(m["id"] == lead["lastPost"] and "could not connect" in m["text"]
+               for m in board("read")["messages"])
+    assert (lead["state"], lead["turnState"], lead["reason"]) == ("blocked", "completed", "read_denied")
+    assert (lead["requestedMode"], lead["resolvedMode"]) == ("full-access", "approval-required")
+    assert lead["run"] == "run-1" and lead["provider"] == "codex"
+    count = board("audit")["count"]
+    finish("denied")
+    assert board("audit")["count"] == count
+    assert not board("queued") and not board("recover")
+    assert not [e for e in board("audit")["entries"] if e["action"] == "failed"]
+    assert launch("denied") == first
+
+    # A disconnected test socket exercises the actual CLI's transport evidence.
+    solo = launch("offline", 1)
+    admit("offline")
+    config = folder / "maya/config.json"
+    original = config.read_text()
+    with socket.socket() as unavailable:
+        unavailable.bind(("127.0.0.1", 0))
+        config.write_text(json.dumps({"server": "http://127.0.0.1:" + str(unavailable.getsockname()[1])}))
+        try:
+            cli("Maya", "home", solo["root"], reject=True)
+        finally:
+            config.write_text(original)
+    finish("offline")
+    assert task("offline")["workers"][0]["reason"] == "read_unreachable"
+
+    launch("solo", 1, root=first["root"])
+    admit("solo")
+    finish("solo")
+    assert task("solo")["workers"][0]["reason"] == "read_unconfirmed"
+    assert blocked("denied")["error"] == "Local access denied."
+
+    retry = launch("retry", root=first["root"])
+    assert admit("retry") == {"retryMaya": "starting"}
+    assert not board("stop", threadId="retryMaya", messageId="retryMaya", queuedOnly=True)
+    cli("Maya", "plan", retry["id"], "Not read yet", reject=True)
+    assert "Request retry" in cli("Maya", "home", retry["root"])
+    assert task("retry")["workers"][0]["readAt"]
+    assert board("queued") == "waiting"
+    cli("Maya", "plan", retry["id"], "Rowan tests, Pixel reviews, Scout checks.")
+    finish("retry", errorCategory="read_denied")
+    assert task("retry")["planId"]
+    assert set(board("admit", key="retry", cancelled=[], parallel=4,
+                     pending=["retry" + n for n in members[1:4]]).values()) == {"starting"}
+    for name in members[1:4]:
+        assert "Request retry" in cli(name, "brief", retry["id"])
+        finish("retry", name)
+    assert all(w["readAt"] and w["state"] == "completed" for w in task("retry")["workers"])
+    assert blocked("denied")["state"] == "blocked"
+    assert not board("queued")
+    evidence = [e["evidence"] for e in board("audit")["entries"] if e["action"] == "board_read"]
+    assert len(evidence) == 4 and all(e["attempt"] == "retry" for e in evidence)
+
+    launch("no-plan")
+    assert admit("no-plan") == {"no-planMaya": "starting"}
+    cli("Maya", "home", task("no-plan")["root"])
+    finish("no-plan")
+    assert blocked("no-plan")["reason"] == "missing_plan"
+
+    def follow(key, thread, root=None, owner=None):
+        t = board("post", key=key, root=root, text=key, workers=[
+            dict(name="Maya", threadId=thread, messageId=key, state="running")])
+        if owner:
+            board("state", key=key, messageId=key, state="steered", ownerMessageId=owner)
+        return t["root"]
+
+    for owner in ("normal", "cancel"):
+        root = follow(owner, owner)
+        follow(owner + "-one", owner, root, owner)
+        follow(owner + "-two", owner, root, owner)
+        if owner == "cancel":
+            board("stop", threadId=owner, messageId=owner + "-one")
+            recovery, = board("recover")
+            assert recovery["state"] == "stopping" and recovery["messageId"] == owner
+        status = "completed" if owner == "normal" else "interrupted"
+        board("state", key=owner, messageId=owner, state=status)
+        for key in (owner, owner + "-one", owner + "-two"):
+            assert task(key)["workers"][0]["state"] == status
+    follow("new", "cancel", root)
+    board("stop", threadId="cancel", messageId="cancel-one")
+    assert task("new")["workers"][0]["state"] == "running"
+    board("state", key="new", messageId="new", state="completed")
+
+    launch("paused")
+    assert not board("queued", agents=[])
+    assert not admit("paused", agents=members[1:])
+    assert all(w["reason"] == "paused" for w in task("paused", agents=[])["workers"])
+    launch("other", 1)
+    assert board("queued", exclude=["pausedMaya"])["key"] == "other"
+    board("wait", key="other", messageId="otherMaya", reason="permission")
+    assert task("other")["workers"][0]["deniedMode"] == "full-access"
+    board("wait", key="other", messageId="otherMaya", reason="no_provider")
+    revision = board("read")["revision"]
+    board("wait", key="other", messageId="otherMaya", reason="no_provider")
+    assert board("read", revision=revision) is None
+    assert admit("other", agents=[], draining=["Maya"]) == {"otherMaya": "starting"}
+    assert not admit("paused", limits={"Maya": 1})
+    assert task("paused", limits={"Maya": 1})["workers"][0]["reason"] == "capacity"
+    finish("other")
+
+    # Reopen actual Build 17 row shapes, including a stranded middle steer.
+    with sqlite3.connect(folder / "board.sqlite") as db:
+        legacy = dict(task("no-plan"), key="legacy")
+        for i, w in enumerate(legacy["workers"]):
+            w.pop("turnState", None)
+            w.pop("reason", None)
+            w.update(threadId="old-" + w["name"], messageId="old-" + w["name"],
+                     state="failed" if i else "completed")
+        dangling = dict(task("normal-one"), key="legacy-steer")
+        dangling["workers"][0].update(messageId="old-steer", state="steered")
+        for old in (legacy, dangling):
+            db.execute("INSERT INTO tasks VALUES (?,?)", (old["key"], json.dumps(old)))
 
 
 with tempfile.TemporaryDirectory() as home:
@@ -319,6 +522,9 @@ with tempfile.TemporaryDirectory() as home:
                 check_integration()
                 chat("Maya", "send", "#home", "I will take search @Rowan", "--reply-to", topic["root"])
                 assert "take search" in chat("Rowan", "home", topic["root"])
+                events = call("read", activity=True)["activity"]
+                assert [(e["kind"], e["to"]) for e in events if e["from"] == "Maya"] == [
+                    ("reply", "Karan"), ("mention", "Rowan")]
                 chat("Rowan", "send", "#home", "I will test search", "--reply-to", topic["root"])
                 assert "test search" in chat("Maya", "home", topic["root"])
             for key in ("first update", "next update", "next update"):
@@ -379,9 +585,21 @@ with tempfile.TemporaryDirectory() as home:
                 assert first["messages"][0]["id"] == topic["root"]
                 assert call("read", query="Test 0", limit=20)["messages"][0]["text"] == "Test 0"
                 assert call("read", revision=first["revision"]) is None
+                for n in range(7):
+                    key = f"page-{n}"
+                    post = call("post", key=key, text=key, workers=[
+                        dict(name="Maya", threadId=key, messageId=key, state="completed")])
+                    if not n:
+                        anchor = post["root"]
+                last = call("read", limit=1, activity=True)
+                assert all(len(last[k]) == 1 for k in ("messages", "tasks", "activity"))
+                older = call("read", limit=1, include=[anchor], activity=True)
+                assert all([m["root"] for m in older[k]] == [anchor, post["root"]]
+                           for k in ("messages", "tasks", "activity"))
             check_scale()
             check_rooms()
             check_operations()
+            check_handoffs()
         finally:
             proc.stdin.close()
             assert proc.wait(timeout=15) == 0

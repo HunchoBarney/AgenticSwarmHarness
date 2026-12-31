@@ -1,3 +1,5 @@
+import { isRuntimeModeAbove } from "@t3tools/contracts/providerPolicy";
+import { useRunLabels } from "./RunLabels";
 import { useAtomValue } from "@effect/atom-react";
 import { chatGitStatusAtom, NO_CHAT_GIT_STATUS_ATOM, vcsEnvironment } from "../../state/vcs";
 import styles from "./home.module.css";
@@ -205,7 +207,7 @@ export function NewTask({
   const [temporary, setTemporary] = useState(defaultPrompt);
   const prompt = inline && !reply?.target ? stored : temporary;
   const setPrompt = inline && !reply?.target ? saveDraft : setTemporary;
-  const [comment, setComment] = useState(!!reply && !reply.peers.length && !reply.target);
+  const [comment, setComment] = useState(!!reply && !reply.target);
   const threads = useQuietThreadShells();
   const fileInput = useRef<HTMLInputElement>(null);
   const [images, setImages] = useState<UploadChatImageAttachment[]>([]);
@@ -214,7 +216,7 @@ export function NewTask({
   const selectedRoom = reply?.space ?? (selected === initialProject ? space : "");
   const projectTeam = useTeam(selected, selectedRoom);
   const rooms = liveRooms(projectTeam.rooms);
-  const route = resolveSwarmAddress(solo ? "" : prompt, rooms, selectedRoom, !!reply);
+  const route = resolveSwarmAddress(solo || comment ? "" : prompt, rooms, selectedRoom, !!reply);
   const team = useTeam(selected, route.id);
   const choices: Choices = {
     ...(!solo && team.room.model ? { model: team.room.model } : {}),
@@ -245,14 +247,28 @@ export function NewTask({
       ? override.count
       : returning.filter((name) => team.agents.some((p) => p.name === name)).length ||
         team.taskSize;
-  const invited = boardRecipients(prompt, team.agents, size, team.lead, returning, route.handle);
+  const invited = boardRecipients(
+    prompt,
+    team.agents,
+    size,
+    team.lead,
+    returning,
+    route.handle,
+    team.cursor,
+  );
   const count = invited.length;
   const lead = boardLead(invited, team.lead);
   const separate =
     !solo &&
     hasBoard() &&
     !comment &&
-    (count > 1 || (!!reply?.peers.length && !reply.peers.some((peer) => peer.name === invited[0])));
+    (count > 1 ||
+      (!!reply?.peers.length &&
+        !reply.peers.some(
+          (peer) =>
+            peer.name === invited[0] &&
+            threads.some((t) => t.id === peer.threadId && t.worktreePath && !t.archivedAt),
+        )));
   const [plan, setPlan] = useState(false);
   const [isolated, setIsolated] = useState(false);
   const [error, setError] = useState("");
@@ -297,6 +313,7 @@ export function NewTask({
     close,
   });
   const { provider, selection, mode, modeAllowed } = tools;
+  const runLabels = useRunLabels();
   const [balance, setBalance] = useLocalStorage("relay.mixed.v1." + scope, true, Schema.Boolean);
   const canMix =
     !solo &&
@@ -427,10 +444,7 @@ export function NewTask({
           reply: reply
             ? {
                 ...reply,
-                keepSettings:
-                  !plan &&
-                  choices.model === initialChoices?.model &&
-                  choices.mode === initialChoices?.mode,
+                keepSettings: false,
               }
             : undefined,
         });
@@ -585,7 +599,7 @@ export function NewTask({
                   {!solo && hasBoard() && (
                     <ComposerControl
                       aria-pressed={comment}
-                      disabled={!!images.length}
+                      disabled={!!images.length || !!reply?.commentOnly}
                       onClick={() => {
                         setComment(!comment);
                         setError("");
@@ -816,6 +830,56 @@ export function NewTask({
             )}
           </ComposerSurface.Shell>
         </TeamContext>
+        {!solo && hasBoard() && project && (
+          <div className="flex flex-wrap items-center gap-x-2 gap-y-1 px-1 pt-1 text-xs text-muted-foreground">
+            <span>{team.room.id ? team.room.name : gt`General`}</span>
+            {comment ? (
+              <span>
+                · <T>Public comment · No new runs</T>
+              </span>
+            ) : (
+              <details className="min-w-0">
+                <summary className="cursor-pointer truncate">
+                  {" "}
+                  {reply ? gt`Start or steer` : gt`Invited`} · {invited.slice(0, 3).join(", ")}{" "}
+                  {count > 3 ? "+" + (count - 3) : ""}
+                </summary>
+                <div className="max-h-32 overflow-auto py-1">
+                  {invited.map((name) => {
+                    const a = team.agents.find((agent) => agent.name === name);
+                    return (
+                      <div key={name}>
+                        {name} · {a?.model?.model ?? (mixed ? gt`Auto mix` : selection?.model)} ·{" "}
+                        {runLabels.mode(
+                          a?.mode && isRuntimeModeAbove(mode, a.mode) ? a.mode : mode,
+                        )}
+                        {a?.maxRuns ? " · " + a.maxRuns : ""}
+                      </div>
+                    );
+                  })}
+                  {modeAllowed && mode !== (team.room.mode ?? "approval-required") && (
+                    <Button
+                      type="button"
+                      size="xs"
+                      variant="outline"
+                      onClick={() => team.defaultAccess(mode)}
+                    >{gt`Use ${{ access: runLabels.mode(mode) }} as swarm default`}</Button>
+                  )}
+                  {reply && (
+                    <p>
+                      <T>Sending as a task can start new provider runs.</T>
+                    </p>
+                  )}
+                </div>
+              </details>
+            )}
+            {reply?.commentOnly && (
+              <span className="text-warning">
+                <T>Retry the plan in Goals.</T>
+              </span>
+            )}
+          </div>
+        )}
         {!solo && route.conflict && (
           <p role="alert">
             <T>Mention one swarm at a time.</T>
@@ -827,6 +891,11 @@ export function NewTask({
         {project && !solo && team.frozen && (
           <p role="alert">
             <T>Swarm paused</T>
+            {team.room.id === route.id && !team.room.archived && (
+              <Button type="button" size="xs" variant="ghost" onClick={() => team.freeze(false)}>
+                <T>Resume assignments</T>
+              </Button>
+            )}
           </p>
         )}
         {project && !comment && !solo && !team.frozen && (!team.agents.length || paused) && (

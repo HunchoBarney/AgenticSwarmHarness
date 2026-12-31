@@ -7,6 +7,10 @@ import {
   subscriptionModels,
   assignedAgent,
   swarmOverview,
+  goalProgress,
+  launchMode,
+  assignmentState,
+  eligibleIssues,
   availablePeers,
   completedUpdate,
   discussionTurn,
@@ -456,6 +460,22 @@ describe("Relay swarm overview", () => {
       messageId: MessageId.make(threadId + state),
     };
   }
+  it("pins stalled setup without counting unstarted peers as failures", () => {
+    const task = {
+      root: "incident",
+      key: "issue-a-0",
+      lead: "Atlas",
+      missingPlan: true,
+      workers: [job("aa", "Atlas", "completed"), job("ab", "Maya", "failed")],
+    };
+    const summary = swarmOverview(roster, [shell("aa", "Atlas", "completed")], [task], (t) =>
+      assignedAgent(t.title),
+    );
+    expect(summary.objectives.map((o) => o.root)).toEqual(["incident"]);
+    expect(summary.members.find((m) => m.agent.name === "Atlas")?.status).toBe("blocked");
+    expect(summary.members.find((m) => m.agent.name === "Maya")?.status).toBe("never_started");
+    expect(task.workers.map((w) => assignmentState(task, w))).toEqual(["blocked", "never_started"]);
+  });
   it("counts each member once, keeps every active thread and ignores private chats", () => {
     const summary = swarmOverview(
       roster,
@@ -591,4 +611,52 @@ it("mixes signed-in subscriptions and respects model-specific limits and active 
       now,
     ),
   ).toEqual([]);
+});
+
+it("preserves room access except for explicit restrictions and plan-only work", () => {
+  expect(launchMode("setup", undefined, "full-access")).toBe("full-access");
+  expect(launchMode("work", "approval-required", "full-access")).toBe("approval-required");
+  expect(launchMode("dream", "full-access", "full-access")).toBe("approval-required");
+});
+it("holds related backlog on setup failure without locking another team", () => {
+  const setup = { id: "a", space: "A", status: "sent", kind: "setup", priority: false };
+  const other = { ...setup, id: "b", space: "B", status: "ready", kind: "work" };
+  const after = { ...other, id: "c", after: "a" };
+  const same = { ...other, id: "d", space: "A", status: "backlog" };
+  const failed = { key: "issue-a-0", root: "r", space: "A", missingPlan: true, workers: [] };
+  expect(eligibleIssues([setup, other, after, same], [failed], true, []).map((t) => t.id)).toEqual([
+    "b",
+  ]);
+  expect(eligibleIssues([setup, other, after, same], [failed], true, ["B"])).toEqual([]);
+  expect(
+    eligibleIssues([{ ...setup, status: "done" }, other, after, same], [failed], true, []).length,
+  ).toBe(3);
+});
+it("ties accepted progress to one goal version", () => {
+  const old = { goalId: "a", status: "done" };
+  expect(goalProgress([old, { ...old, goalId: "b", status: "ready" }], "a")).toEqual({
+    count: 1,
+    total: 1,
+    percent: 100,
+  });
+});
+it("rotates fresh assignments while preserving explicit recipients", () => {
+  expect(boardRecipients("do", relayPeers, 2, undefined, [], undefined, 2)).toEqual([
+    "Scout",
+    "Ember",
+  ]);
+  expect(boardRecipients("do", relayPeers, 2, undefined, ["Atlas", "Maya"], undefined, 2)).toEqual([
+    "Atlas",
+    "Maya",
+  ]);
+  const old = scaleRoster([], 256);
+  expect(
+    scaleRoster(
+      [],
+      4,
+      undefined,
+      [],
+      old.map((a) => a.name),
+    ).every((a) => !a.name.startsWith("Agent")),
+  ).toBe(true);
 });

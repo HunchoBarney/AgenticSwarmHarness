@@ -2,7 +2,12 @@ import { useState } from "react";
 import { T, useGT } from "gt-react";
 import { Archive, Pause, Play, Plus, Settings2 } from "lucide-react";
 import type { EnvironmentProject } from "@t3tools/client-runtime/state/shell";
-import { maxSwarmSize, swarmSize, swarmHandle } from "@t3tools/client-runtime/relay-feed";
+import {
+  scaleRoster,
+  maxSwarmSize,
+  swarmSize,
+  swarmHandle,
+} from "@t3tools/client-runtime/relay-feed";
 import { randomUUID } from "../../lib/utils";
 import { Button } from "../ui/button";
 import { Checkbox } from "../ui/checkbox";
@@ -146,6 +151,21 @@ export function RoomEditor({
     team.history.some((a) => a.handle === handle) ||
     team.rooms.some((r) => r.id !== room?.id && swarmHandle(r.name) === handle);
   const valid = /^[a-z][a-z0-9_]{0,31}$/.test(handle) && !taken;
+  const preview =
+    room?.profiles.filter((p) => !p.paused) ??
+    (target
+      ? scaleRoster(
+          [],
+          target,
+          undefined,
+          [],
+          [
+            ...team.history.map((m) => m.name),
+            ...team.rooms.map((r) => swarmHandle(r.name)),
+            handle,
+          ],
+        )
+      : []);
   const ready =
     valid &&
     target &&
@@ -205,6 +225,11 @@ export function RoomEditor({
                     ? "@" + handle
                     : gt`Start with a letter. Use letters, numbers and underscores.`}
               </span>
+            )}
+            {!name && (
+              <p className="-mt-2 text-xs text-muted-foreground">
+                <T>Enter a name to create your swarm.</T>
+              </p>
             )}
             <label className="grid gap-1.5">
               <T>Instructions</T>
@@ -272,6 +297,44 @@ export function RoomEditor({
                 {gt`${{ count: Math.min(participants, count) }} at once`}
               </span>
             )}
+            {!room && participants > 0 && target > 0 && (
+              <div className="space-y-2 rounded-md bg-muted/40 p-3 text-xs">
+                <div className="flex flex-wrap gap-1" aria-hidden>
+                  {preview.slice(0, 64).map((p, i) => (
+                    <span
+                      key={p.name}
+                      className={
+                        "size-2.5 rounded-sm " +
+                        (i === 0
+                          ? "bg-warning"
+                          : i < Math.min(participants, count)
+                            ? "bg-success"
+                            : i < participants
+                              ? "bg-primary"
+                              : "border border-muted-foreground/50")
+                      }
+                    />
+                  ))}
+                </div>
+                <p className="text-muted-foreground">
+                  {participants > 1
+                    ? gt`The lead starts first. Others wait for a plan.`
+                    : gt`1 agent`}
+                </p>
+                <details>
+                  <summary className="cursor-pointer">
+                    {preview[0]?.name} · {participants > 1 ? gt`Lead` : gt`Invited`} ·{" "}
+                    {Math.max(0, participants - count)} <T>Queued</T>
+                  </summary>
+                  <p className="mt-1 break-words">
+                    {preview
+                      .slice(0, participants)
+                      .map((p) => p.name)
+                      .join(", ")}
+                  </p>
+                </details>
+              </div>
+            )}
             {(project.trackedFolders?.length ?? 0) > 0 && (
               <fieldset className="grid gap-2">
                 <legend className="mb-2">
@@ -312,6 +375,16 @@ export function RoomEditor({
             <div className="flex flex-wrap gap-2 text-xs">
               {tools.picker}
               {tools.permissions}
+              {!!tools.provider && !tools.modeAllowed && (
+                <p role="alert">
+                  <T>Choose an available permission mode.</T>
+                </p>
+              )}
+              {!tools.provider && (
+                <Button size="xs" variant="ghost" onClick={tools.setup}>
+                  <T>Set up a provider</T>
+                </Button>
+              )}
             </div>
           </div>
         </DialogPanel>
