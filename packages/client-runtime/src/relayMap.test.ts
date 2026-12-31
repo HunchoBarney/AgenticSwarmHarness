@@ -1,6 +1,7 @@
 import { describe, expect, it } from "vite-plus/test";
 import {
   relayCommunicationMap,
+  stoppedTask,
   relayMapEvents,
   relayWorkMap,
   type RelayMapEvent,
@@ -84,4 +85,22 @@ describe("Relay work map", () => {
     expect(attempts[0]?.lead).toBeUndefined();
     expect(attempts[0]?.plan).toBeNull();
   });
+});
+
+it("separates an explicit stop before the plan from an unexpected interruption", () => {
+  const task = {
+    key: "run",
+    at: dm.at,
+    lead: "Aria",
+    missingPlan: true,
+    workers: [
+      { name: "Aria", state: "interrupted", stopRequested: true },
+      { name: "Ezra", state: "never_started" },
+    ],
+  };
+  expect(stoppedTask(task)).toBe(true);
+  expect(relayWorkMap([task])[0]).toMatchObject({ active: false, blocked: false, plan: null });
+  task.workers[0]!.stopRequested = false;
+  expect(stoppedTask(task)).toBe(false);
+  expect(relayWorkMap([task])[0]).toMatchObject({ active: false, blocked: true, plan: "missing" });
 });

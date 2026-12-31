@@ -1484,21 +1484,20 @@ const make = Effect.gen(function* () {
       // The read can fail in the same outage, which says nothing about the run.
       Effect.catchCause(() => Effect.succeed(true)),
     );
-    return persistFailure.pipe(
+    // A stop can settle the run while checkout cleanup is still finishing.
+    return runIsPreparing.pipe(
+      Effect.flatMap((preparing) => (preparing ? persistFailure : Effect.void)),
+      Effect.asVoid,
       Effect.catchCause((persistCause) =>
         Effect.gen(function* () {
+          if (!(yield* runIsPreparing)) return;
           yield* Effect.logWarning("Failed to persist thread workspace preparation failure", {
             commandId: input.commandId,
             threadId,
             cause,
             persistCause,
           });
-          if (
-            !retryPersistence ||
-            Cause.hasInterruptsOnly(persistCause) ||
-            !(yield* runIsPreparing)
-          )
-            return;
+          if (!retryPersistence || Cause.hasInterruptsOnly(persistCause)) return;
           // A full disk rejects this write as well, and nothing else moves the run out of
           // "preparing", so it would hold the thread's queue until a restart. Retry until
           // storage recovers or the run settles another way.

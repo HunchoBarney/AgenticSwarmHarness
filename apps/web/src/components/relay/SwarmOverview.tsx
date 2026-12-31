@@ -4,6 +4,7 @@ import type {
 } from "@t3tools/client-runtime/state/shell";
 import {
   assignmentLive,
+  stoppedTask,
   activityTime,
   feedStatus,
   type RelayAgent,
@@ -183,14 +184,16 @@ export function SwarmOverview(props: Props) {
   const labelsForRun = useRunLabels();
   const byRoot = new Map<string, Snapshot["tasks"][number]>();
   for (const task of board.tasks)
-    if (!task.key.startsWith("peer-") && (!byRoot.has(task.root) || task.key.startsWith("issue-")))
-      byRoot.set(task.root, task);
+    if (!task.key.startsWith("peer-") && task.workers.length) byRoot.set(task.root, task);
   const remaining = new Set(ops.tickets.filter((t) => t.status !== "done").map(ticketKey));
   const objectives = swarm.objectives
     .filter((o) => {
       const t = byRoot.get(o.root);
       return (
-        t && !ops.accepted.includes(t.key) && (!t.key.startsWith("issue-") || remaining.has(t.key))
+        t &&
+        !stoppedTask(t) &&
+        !ops.accepted.includes(t.key) &&
+        (!t.key.startsWith("issue-") || remaining.has(t.key))
       );
     })
     .sort(

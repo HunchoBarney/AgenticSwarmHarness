@@ -2,6 +2,11 @@
   container: map / inline-size;
   --map-height: clamp(22rem, calc(100dvh - 19rem), 50rem);
 }
+@media (max-height: 38rem) {
+  .frame {
+    --map-height: clamp(14rem, 100dvh - 16rem, 22rem);
+  }
+}
 .tools {
   display: flex;
   flex-wrap: wrap;

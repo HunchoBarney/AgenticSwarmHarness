@@ -34,6 +34,7 @@ type Assignment = {
   readonly name: string;
   readonly state?: string | undefined;
   readonly reason?: string | undefined;
+  readonly stopRequested?: boolean | undefined;
 };
 
 type Attempt = {
@@ -47,9 +48,27 @@ type Attempt = {
 
 type Plan = Pick<Attempt, "lead" | "missingPlan">;
 
+// T3 reports a user cancellation as an interruption. Keep its actual outcome
+// for the ledger while distinguishing a requested stop from a failed plan.
+function wasStopped(w: Assignment) {
+  return (
+    w.state === "stopped" ||
+    w.state === "cancelled" ||
+    (w.stopRequested && w.state === "interrupted")
+  );
+}
+export function stoppedTask(task: Pick<Attempt, "workers">) {
+  return (
+    task.workers.some(wasStopped) &&
+    task.workers.every(
+      (w) => wasStopped(w) || w.state === "completed" || w.state === "never_started",
+    )
+  );
+}
 export function assignmentState(task: Plan, worker: Assignment) {
+  if (wasStopped(worker)) return "stopped";
   if (task.missingPlan) {
-    if (worker.name === task.lead) return worker.state === "stopped" ? "stopped" : "blocked";
+    if (worker.name === task.lead) return "blocked";
     return "never_started";
   }
   return worker.state ?? "unknown";
@@ -91,16 +110,19 @@ export function relayWorkMap<T extends Attempt>(tasks: readonly T[]) {
         ["running", "steered"].includes(assignmentState(task, worker)),
       ).length;
       const active = !task.missingPlan && task.workers.some(assignmentLive);
-      const blocked = needsRepair(task) || task.workers.some(({ reason }) => reason === "paused");
-      const plan = !task.lead
-        ? null
-        : task.missingPlan
-          ? "missing"
-          : task.planId
-            ? "recorded"
-            : active
-              ? "pending"
-              : "unknown";
+      const stopped = stoppedTask(task);
+      const blocked =
+        !stopped && (needsRepair(task) || task.workers.some(({ reason }) => reason === "paused"));
+      const plan =
+        !task.lead || (stopped && !task.planId)
+          ? null
+          : task.missingPlan
+            ? "missing"
+            : task.planId
+              ? "recorded"
+              : active
+                ? "pending"
+                : "unknown";
       const issue = /^(issue-.+)-(\d+)$/.exec(task.key);
       const historical = !!issue && Number(issue[2]) !== latest.get(issue[1]!);
       return { task, lead, downstream, running, active, blocked, plan, historical } as const;

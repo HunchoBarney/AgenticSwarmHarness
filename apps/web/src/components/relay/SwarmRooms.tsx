@@ -8,6 +8,10 @@ import {
   swarmSize,
   swarmHandle,
 } from "@t3tools/client-runtime/relay-feed";
+import { changeOperations } from "./operations";
+import { projectKey } from "./project";
+import { hasBoard } from "./Swarm";
+import { usePrimaryEnvironmentId } from "../../state/environments";
 import { randomUUID } from "../../lib/utils";
 import { Button } from "../ui/button";
 import { Checkbox } from "../ui/checkbox";
@@ -40,7 +44,7 @@ export function RoomsBar({
   const gt = useGT();
   const archived = team.rooms.filter((r) => r.archived);
   const rooms = team.rooms.filter((r) => !r.archived);
-  if (!agents && rooms.length === 1) return null;
+
   return (
     <div className="flex flex-wrap items-center gap-1 border-b border-border px-3 py-2">
       <div className="flex min-w-24 flex-1 gap-1 overflow-x-auto">
@@ -100,12 +104,12 @@ export function RoomsBar({
               </MenuPopup>
             </Menu>
           )}
-          <Button variant="outline" size="sm" onClick={() => edit(null)}>
-            <Plus />
-            <T>New swarm</T>
-          </Button>
         </>
       )}
+      <Button variant="outline" size="sm" onClick={() => edit(null)}>
+        <Plus />
+        <T>New swarm</T>
+      </Button>
     </div>
   );
 }
@@ -125,9 +129,13 @@ export function RoomEditor({
 }) {
   const gt = useGT();
   const [name, setName] = useState(room?.name ?? "");
+  const [task, setTask] = useState("");
+  const [planOnly, setPlanOnly] = useState(false);
+  const start = !room && !!task.trim();
+  const local = usePrimaryEnvironmentId() === project.environmentId && hasBoard();
   const [purpose, setPurpose] = useState(room?.purpose ?? "");
   const [size, setSize] = useState("4");
-  const [perTask, setPerTask] = useState("8");
+  const [perTask, setPerTask] = useState("4");
   const [slots, setSlots] = useState(String(room?.parallel ?? 4));
   const [folders, setFolders] = useState(room?.folders);
   const [choices, change] = useComposerChoices({
@@ -175,7 +183,7 @@ export function RoomEditor({
     count <= 64 &&
     folders?.length !== 0;
   function save() {
-    if (!ready) return;
+    if (!ready || (start && (!tools.selection || !local || !tools.modeAllowed))) return;
     const id = room?.id ?? randomUUID();
     team.saveRoom(
       {
@@ -190,6 +198,33 @@ export function RoomEditor({
       },
       target,
     );
+    if (start && tools.selection) {
+      const ticketId = randomUUID();
+      const title = task.trim().split("\n")[0]!;
+      const body = task.trim().slice(title.length + 1);
+      changeOperations(projectKey(project), (old) => ({
+        ...old,
+        space: id,
+        tickets: [
+          ...old.tickets,
+          {
+            id: ticketId,
+            title,
+            body,
+            space: id,
+            priority: false,
+            kind: "work",
+            mode: tools.mode,
+            model: tools.selection ?? undefined,
+            planOnly,
+            status: "ready",
+            // A standalone first request must not inherit unrelated project instructions.
+            goal: "",
+            queuedAt: new Date().toISOString(),
+          },
+        ],
+      }));
+    }
     select(id);
     close();
   }
@@ -231,16 +266,34 @@ export function RoomEditor({
                 <T>Enter a name to create your swarm.</T>
               </p>
             )}
-            <label className="grid gap-1.5">
-              <T>Instructions</T>
+            {!room && (
+              <label className="grid gap-1.5">
+                <T>First task</T>
+                <Textarea
+                  value={task}
+                  onChange={(e) => setTask(e.target.value)}
+                  placeholder={gt`What should the swarm do first?`}
+                  aria-label={gt`First task`}
+                />
+                <span className="text-xs text-muted-foreground">
+                  {start
+                    ? gt`Starts on Home with the model and access below.`
+                    : gt`Leave blank to create the swarm without starting work.`}
+                </span>
+              </label>
+            )}
+            <details open={!!room}>
+              <summary className="cursor-pointer text-xs text-muted-foreground">
+                <T>Standing instructions</T>
+              </summary>
               <Textarea
-                rows={3}
-                maxLength={3000}
+                className="mt-2"
+                aria-label={gt`Instructions`}
                 value={purpose}
                 onChange={(e) => setPurpose(e.target.value)}
-                placeholder={gt`What should this swarm work on?`}
+                placeholder={gt`Guidance to use on every task`}
               />
-            </label>
+            </details>
             <div className="flex items-end gap-2">
               {!room && (
                 <label className="grid flex-1 gap-1.5">
@@ -284,7 +337,10 @@ export function RoomEditor({
                     size="xs"
                     key={n}
                     variant={Number(size) === n ? "secondary" : "outline"}
-                    onClick={() => setSize(String(n))}
+                    onClick={() => {
+                      setSize(String(n));
+                      setPerTask(String(Math.min(8, n)));
+                    }}
                   >
                     {n}
                   </Button>
@@ -372,6 +428,17 @@ export function RoomEditor({
                 </p>
               </fieldset>
             )}
+            {start && (
+              <label className="flex items-center gap-2 text-xs">
+                <Checkbox checked={planOnly} onCheckedChange={(v) => setPlanOnly(v === true)} />
+                <T>Plan only · no file edits</T>
+              </label>
+            )}
+            {start && !local && (
+              <p role="alert">
+                <T>Home requires a local project. Use Messages for a remote conversation.</T>
+              </p>
+            )}
             <div className="flex flex-wrap gap-2 text-xs">
               {tools.picker}
               {tools.permissions}
@@ -405,8 +472,15 @@ export function RoomEditor({
           <Button variant="ghost" onClick={close}>
             <T>Cancel</T>
           </Button>
-          <Button disabled={!ready || (!!tools.provider && !tools.modeAllowed)} onClick={save}>
-            {room ? gt`Save` : gt`Create swarm`}
+          <Button
+            disabled={
+              !ready ||
+              (!!tools.provider && !tools.modeAllowed) ||
+              (start && (!local || !tools.selection))
+            }
+            onClick={save}
+          >
+            {room ? gt`Save` : start ? gt`Create and start` : gt`Create swarm`}
           </Button>
         </DialogFooter>
       </DialogPopup>

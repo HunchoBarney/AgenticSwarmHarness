@@ -9,6 +9,8 @@ import { SharedTooltipTrigger } from "../ui/shared-tooltip";
 
 export function AboutVersionTitle() {
   const gt = useGT();
+  const build = document.querySelector<HTMLMetaElement>('meta[name="relay-build"]')?.content;
+  const version = build ? `Relay ${build} · T3 ${APP_VERSION}` : APP_VERSION;
   const messages = useMessages();
   const { copyToClipboard } = useCopyToClipboard<void>({
     target: {
@@ -37,10 +39,10 @@ export function AboutVersionTitle() {
           render={
             <InlineButton
               tone="muted"
-              aria-label={gt`Copy version ${{ version: APP_VERSION }}`}
-              onClick={() => copyToClipboard(APP_VERSION, undefined)}
+              aria-label={gt`Copy version ${{ version }}`}
+              onClick={() => copyToClipboard(version, undefined)}
             >
-              {APP_VERSION}
+              {version}
             </InlineButton>
           }
           label={

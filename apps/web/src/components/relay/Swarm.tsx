@@ -66,6 +66,7 @@ const Worker = Schema.Struct({
   model: Schema.optional(Schema.String),
   state: Schema.optional(Schema.String),
   turnState: Schema.optional(Schema.String),
+  stopRequested: Schema.optional(Schema.Boolean),
   readAt: Schema.optional(Schema.String),
   lastPost: Schema.optional(Schema.String),
   reason: Schema.optional(Schema.String),
@@ -148,6 +149,16 @@ const Address = Schema.Struct({
 });
 const decodeBoard = Schema.decodeUnknownSync(Board);
 const decodeAddress = Schema.decodeUnknownSync(Address);
+const decodeBriefing = Schema.decodeUnknownSync(
+  Schema.NullOr(
+    Schema.Struct({
+      request: Schema.String,
+      original: Schema.optional(Schema.String),
+      plan: Schema.optional(Schema.String),
+      recent: Schema.Array(Schema.Struct({ author: Schema.String, text: Schema.String })),
+    }),
+  ),
+);
 const decodeAdmissions = Schema.decodeUnknownSync(
   Schema.Record(Schema.String, Schema.Literals(["starting", "stopped", "failed"])),
 );
@@ -404,6 +415,7 @@ function Reporter({ job }: { job: Job }) {
             key: job.key,
             messageId: job.messageId,
             source: m.id,
+            threadId: job.threadId,
             text: m.text,
           });
           sent.current.add(m.id);
@@ -993,6 +1005,7 @@ export function usePostBoard() {
         launch: {
           workspace: project.workspaceRoot,
           requireRead: true,
+          nativeBriefing: true,
           invite: invited,
           lead,
           checkout,
@@ -1041,6 +1054,7 @@ const decodeQueued = Schema.decodeUnknownSync(
     ),
     launch: Schema.Struct({
       workspace: Schema.String,
+      nativeBriefing: Schema.optional(Schema.Boolean),
       invite: Schema.Array(Schema.String),
       lead: Schema.optional(Schema.String),
       checkout: Schema.Struct({
@@ -1172,6 +1186,11 @@ function QueuePump({ project }: { project: EnvironmentProject }) {
           runtimeMode: w.requestedMode ?? launch.checkout.runtimeMode,
           interactionMode: launch.checkout.interactionMode,
         };
+        const briefing = launch.nativeBriefing
+          ? decodeBriefing(await request(repo, "briefing", { key, messageId, threadId }))
+          : undefined;
+        if (cancelled.has(messageId)) return state(job, "stopped");
+        if (briefing === null) throw new Error(gt`This assignment is no longer available on Home.`);
         const input = discussionTurn({
           room: { speaker: name, remaining: 0, queue: [], open: true },
           request: launch.text,
@@ -1186,6 +1205,7 @@ function QueuePump({ project }: { project: EnvironmentProject }) {
           repositories: launch.repositories,
           project: { ...team, agents: team.roster, memory: launch.memory },
           board: {
+            ...(briefing ? { briefing } : {}),
             joining: launch.joining,
             root: info.root,
             id: info.id,

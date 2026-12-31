@@ -21,6 +21,8 @@ const Task = Schema.Struct({
   goal: Schema.optional(Schema.String),
   retry: Schema.optional(Schema.Number),
   mode: Schema.optional(RuntimeMode),
+  model: Schema.optional(ModelSelection),
+  planOnly: Schema.optional(Schema.Boolean),
   goalId: Schema.optional(Schema.String),
   evidence: Schema.optional(Schema.String),
   queuedAt: Schema.optional(Schema.String),

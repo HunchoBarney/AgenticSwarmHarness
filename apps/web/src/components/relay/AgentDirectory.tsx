@@ -44,6 +44,11 @@ import { PostTime } from "./PostText";
 import { useTeam, type Profile } from "./roster";
 import styles from "./home.module.css";
 
+function assignmentTitle(name: string, title: string) {
+  const prefix = name + " · ";
+  return title.startsWith(prefix) ? title.slice(prefix.length) : title;
+}
+
 function ProfileEditor({
   project,
   team,
@@ -61,7 +66,8 @@ function ProfileEditor({
   const [paused, setPaused] = useState(profile?.paused ?? false);
   const [lead, setLead] = useState(!!profile && team.lead === profile.name);
   const [limit, setLimit] = useState(profile?.maxRuns?.toString() ?? "");
-  const [override, setOverride] = useState(!!profile?.model || !!profile?.mode);
+  const [override, setOverride] = useState(!!profile?.model);
+  const [limitAccess, setLimitAccess] = useState(!!profile?.mode);
   const [choices, change] = useComposerChoices({
     ...(profile?.model ? { model: profile.model } : {}),
     ...(profile?.mode ? { mode: profile.mode } : {}),
@@ -92,14 +98,20 @@ function ProfileEditor({
         <form
           onSubmit={(e) => {
             e.preventDefault();
-            if (used || invalid || (override && (!tools.selection || !tools.modeAllowed))) return;
+            if (
+              used ||
+              invalid ||
+              (override && !tools.selection) ||
+              (limitAccess && !tools.modeAllowed)
+            )
+              return;
             team.update(
               {
                 name: name.trim(),
                 instructions: instructions.trim(),
                 paused,
                 model: override ? (tools.selection ?? undefined) : undefined,
-                mode: override ? tools.mode : undefined,
+                mode: limitAccess ? tools.mode : undefined,
                 maxRuns: limit ? Number(limit) : undefined,
               },
               lead,
@@ -161,23 +173,30 @@ function ProfileEditor({
                 />
               </Label>
               <Label className="flex items-center justify-between">
-                <T>Pin model and access limit</T>
+                <T>Pin model</T>
                 <Switch checked={override} onCheckedChange={setOverride} />
               </Label>
               {override && (
                 <div className="flex flex-wrap items-center gap-1 text-xs">
                   {tools.picker}
-                  {tools.permissions}
                   <p className="text-muted-foreground">
-                    <T>
-                      New runs use this model without fallback. The stricter access setting wins.
-                    </T>
+                    <T>New runs use this model without fallback.</T>
                   </p>
                   {!tools.selection && (
                     <Button variant="outline" size="xs" onClick={tools.setup}>
                       <T>Set up a provider</T>
                     </Button>
                   )}
+                </div>
+              )}
+              <Label className="flex items-center justify-between">
+                <T>Limit this agent’s access</T>
+                <Switch checked={limitAccess} onCheckedChange={setLimitAccess} />
+              </Label>
+              {limitAccess && (
+                <div className="flex flex-wrap items-center gap-2 text-xs">
+                  {tools.permissions}
+                  <T>The stricter setting wins, even for Full access tasks.</T>
                   {!tools.modeAllowed && (
                     <p className="text-warning">
                       <T>Choose an available permission mode.</T>
@@ -201,7 +220,12 @@ function ProfileEditor({
             </Button>
             <Button
               type="submit"
-              disabled={invalid || used || (override && (!tools.selection || !tools.modeAllowed))}
+              disabled={
+                invalid ||
+                used ||
+                (override && !tools.selection) ||
+                (limitAccess && !tools.modeAllowed)
+              }
             >
               {profile ? gt`Save` : gt`Create agent`}
             </Button>
@@ -601,11 +625,7 @@ export function AgentDirectory({
                   )}
                   {recent && (
                     <span className="flex gap-2 text-xs text-muted-foreground">
-                      <span className="truncate">
-                        {recent.title.startsWith(agent.name + " · ")
-                          ? recent.title.slice(agent.name.length + 3)
-                          : recent.title}
-                      </span>
+                      <span className="truncate">{assignmentTitle(agent.name, recent.title)}</span>
                       <span className="shrink-0">
                         <PostTime timestamp={activityTime(recent)} />
                       </span>
@@ -789,7 +809,11 @@ export function AgentDirectory({
             {stopping.map((j) => (
               <div key={j.id} className="flex items-center gap-2 border-b py-2 text-xs">
                 <span className="truncate">
-                  {j.name} · {j.thread?.title ?? board.tasks.find((t) => t.root === j.root)?.title}
+                  {j.name} ·{" "}
+                  {assignmentTitle(
+                    j.name,
+                    j.thread?.title ?? board.tasks.find((t) => t.root === j.root)?.title ?? j.id,
+                  )}
                 </span>
                 <Button
                   size="xs"

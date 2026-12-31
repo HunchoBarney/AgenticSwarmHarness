@@ -48,6 +48,8 @@ cp "$root"/{BUILD,REVISION,LICENSE,TRADEMARK.md,'Open Relay.command',launch.sh,u
 install -m 755 scripts/relay/GitHub.command "$resources/GitHub.command"
 mv "$root/Runtime" "$resources/"
 ln -s Relay.app/Contents/Resources/Runtime "$root/Runtime"
+codesign --force --sign - "$resources/Runtime/t3"
+codesign --verify --strict "$resources/Runtime/t3"
 codesign --force --sign - "$app"
 codesign --verify --strict "$app"
 (cd "$tmp" && zip -qry -6 Relay-Mac.zip Relay)

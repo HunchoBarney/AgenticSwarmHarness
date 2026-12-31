@@ -205,6 +205,14 @@ def check_rooms():
     spaces = [{"id": "", "agents": ["Pixel"]},
               {"id": engineering, "agents": ["Aria", "Milo"], "parallel": 2},
               {"id": research, "agents": ["Jade"], "parallel": 1}]
+    # The first named swarm may be archived before its first refresh.
+    # General is unchanged, but the client still needs a complete combined page.
+    base = call("read", repo="first-swarm", spaces=spaces[:1])
+    archived = [spaces[0], dict(spaces[1], agents=[])]
+    combined = call("read", repo="first-swarm", spaces=archived, revision=base["revision"])
+    assert combined["revision"] != base["revision"]
+    assert call("read", repo="first-swarm", spaces=archived, revision=combined["revision"]) is None
+
     def board(op, **kwargs):
         return call(op, repo="multi", spaces=spaces, **kwargs)
     one = board("post", space=engineering, key="task-a", text="Inspect checkout", workers=[
@@ -348,6 +356,7 @@ def check_handoffs():
         assert board("recover")[0]["state"] == "stopping"
         finish("paused", status="interrupted")
         assert blocked("paused")["turnState"] == "interrupted"
+        assert blocked("paused")["stopRequested"]
         assert not board("queued") and not board("recover")
         print("PASS read gate, denied/late plan, never-started peers, per-run stop, steer recovery and pause")
         return
@@ -425,6 +434,37 @@ def check_handoffs():
     assert not board("queued")
     evidence = [e["evidence"] for e in board("audit")["entries"] if e["action"] == "board_read"]
     assert len(evidence) == 4 and all(e["attempt"] == "retry" for e in evidence)
+
+    native = launch("relay", count=2)
+    def packet(who):
+        return board("briefing", key="relay", messageId="relay"+who, threadId="relay"+who)
+
+    def update(who, source, text):
+        board("update", key="relay", messageId="relay"+who, threadId="relay"+who,
+              source=source, text=text)
+
+    assert packet("Maya") is None
+    assert admit("relay") == {"relayMaya": "starting"}
+    assert packet("Maya")["request"] == "Request relay"
+    assert packet("Rowan") is None
+    assert not task("relay")["workers"][0].get("readAt")
+    update("Maya", "bad-id", "Team plan deadbeef:0\nOther post")
+    assert not task("relay").get("planId") and not task("relay")["workers"][0].get("readAt")
+    plan = "Team plan " + native["id"] + "\nMaya checks code. Rowan checks tests."
+    update("Maya", "native-plan", plan)
+    update("Maya", "native-plan", plan)
+    assert task("relay")["planId"] and task("relay")["workers"][0]["readAt"]
+    assert admit("relay")["relayRowan"] == "starting"
+    assert "Rowan checks tests" in packet("Rowan")["plan"]
+    update("Rowan", "native-confirm", "Home " + native["id"] + "\nChecking tests.")
+    finish("relay")
+    finish("relay", "Rowan")
+    assert all(w["readAt"] and w["state"] == "completed" for w in task("relay")["workers"])
+    assert packet("Rowan") is None
+    rows = [m for m in board("read")["messages"] if m["root"] == native["root"]]
+    assert sum(m["text"].startswith("Team plan\n") for m in rows) == 1
+    assert any(m["text"] == "Checking tests." for m in rows)
+    print("PASS native Home acknowledgements, stale post refusal, one lead plan and worker briefing")
 
     launch("no-plan")
     assert admit("no-plan") == {"no-planMaya": "starting"}

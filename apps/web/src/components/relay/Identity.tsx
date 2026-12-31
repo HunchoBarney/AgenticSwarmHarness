@@ -13,7 +13,10 @@ export function RelayLogo() {
 export function Avatar({ agent, size = 34 }: { agent: RelayAgent; size?: number }) {
   const { color, handle } = agent;
   if (!relayAgents.some((a) => a.handle === handle)) {
-    const initials = handle.match(/\d{1,3}$/)?.[0] ?? handle.slice(0, 2).toUpperCase();
+    const number = handle.match(/\d+$/)?.[0] ?? "";
+    const initials = /^agent\d+$/.test(handle)
+      ? number.slice(-3)
+      : (handle.slice(0, 2) + (handle.length > 2 ? number.slice(-1) : "")).toUpperCase();
     return (
       <span
         aria-hidden="true"

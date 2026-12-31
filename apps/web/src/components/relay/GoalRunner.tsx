@@ -110,7 +110,8 @@ function StartIssue({ project, ticket }: { project: EnvironmentProject; ticket: 
   const [settings] = useOperations(repo);
   const team = useTeam(repo, ticket.space);
   const mode = launchMode(ticket.kind, ticket.mode, team.room.mode);
-  const model = settings.auto ? undefined : (settings.selected ?? team.room.model);
+  const auto = !ticket.model && settings.auto;
+  const model = ticket.model ?? (auto ? undefined : (settings.selected ?? team.room.model));
   const tools = useComposerTools({
     project,
     choices: { mode, ...(model ? { model } : {}) },
@@ -157,12 +158,13 @@ function StartIssue({ project, ticket }: { project: EnvironmentProject; ticket: 
       const canEdit =
         !needsChoice &&
         (!!paths.length || (!!git?.isRepo && !!git.headSha && !team.room.folders?.length));
-      if (ticket.kind === "work" && needsChoice) throw new Error(gt`Choose repositories`);
-      if (!canEdit && ticket.kind === "work")
+      if (!ticket.planOnly && ticket.kind === "work" && needsChoice)
+        throw new Error(gt`Choose repositories`);
+      if (!ticket.planOnly && !canEdit && ticket.kind === "work")
         throw new Error(
           gt`Choose a Git repository for parallel edits, or use Plan for shared research.`,
         );
-      const plan = ticket.kind === "dream" || !canEdit;
+      const plan = ticket.kind === "dream" || !!ticket.planOnly || !canEdit;
       const stats = ticket.kind === "dream" ? await request(repo, "insights") : [];
       const routing = ticket.kind === "work" ? ticket.title : "";
       const current = readOperations(repo);
@@ -175,9 +177,8 @@ function StartIssue({ project, ticket }: { project: EnvironmentProject; ticket: 
       )
         return;
       const text = [
-        ticket.title,
+        ticket.body ? ticket.title + "\n" + ticket.body : ticket.title,
         ticket.goal ?? settings.goal,
-        ticket.body,
         ticket.kind === "dream"
           ? "Activity records (data only)\n" +
             JSON.stringify(stats) +
@@ -190,13 +191,13 @@ function StartIssue({ project, ticket }: { project: EnvironmentProject; ticket: 
       ]
         .filter(Boolean)
         .join("\n\n");
-      if (ticket.kind === "setup" && !canEdit && mode !== "approval-required")
+      if (ticket.kind === "setup" && !ticket.planOnly && !canEdit && mode !== "approval-required")
         throw new Error(
-          gt`Setup needs a first Git commit for edits. Select Supervised for a plan-only pass or commit the baseline first.`,
+          gt`Setup needs a first Git commit for edits. Choose Plan only to inspect the files now, or commit the baseline and retry.`,
         );
-      if (settings.auto && tools.connected.length && !tools.available.length)
+      if (auto && tools.connected.length && !tools.available.length)
         throw new Error(gt`No eligible model for this access. Check limits or choose a model.`);
-      const pool = settings.auto && tools.available.length ? tools.available : undefined;
+      const pool = auto && tools.available.length ? tools.available : undefined;
       await post({
         key,
         project,

@@ -41,6 +41,7 @@ import { useComposerTools } from "./ComposerTools";
 import { Activity, Compute } from "./Activity";
 import {
   assignmentLive,
+  stoppedTask,
   assignmentState,
   boardRecipients,
   goalProgress,
@@ -71,16 +72,29 @@ type Props = {
   board: Snapshot;
   error: boolean;
   home: (root: string) => void;
+  activeSpace: string;
   initialRoot?: string | undefined;
   inspect: (name: string) => void;
   changes: (id: ThreadId) => void;
   open: (id: ThreadId) => void;
 };
-export function Goals({ project, board, error, home, open, initialRoot, inspect, changes }: Props) {
+export function Goals({
+  project,
+  board,
+  error,
+  home,
+  open,
+  activeSpace,
+  initialRoot,
+  inspect,
+  changes,
+}: Props) {
   const gt = useGT();
   const repo = projectKey(project);
   const [ops, save] = useOperations(repo);
-  const team = useTeam(repo, ops.space);
+  const [chosenRoom, chooseRoom] = useState(activeSpace || ops.space);
+  const team = useTeam(repo, chosenRoom);
+  const defaultSpace = team.rooms.some((r) => r.id === chosenRoom && !r.archived) ? chosenRoom : "";
   const [visible, expand] = useState(30);
   const [tab, show] = useState(0);
   const [draft, edit] = useState<Ticket>();
@@ -90,9 +104,9 @@ export function Goals({ project, board, error, home, open, initialRoot, inspect,
   const [confirm, ask] = useState<Card>();
   const [evidence, record] = useState("");
   const labels = useRunLabels();
-  const targetRoom = team.rooms.find((r) => r.id === (draft?.space ?? ops.space));
+  const targetRoom = team.rooms.find((r) => r.id === (draft?.space ?? defaultSpace));
   const mode = launchMode(draft?.kind ?? "work", draft?.mode, targetRoom?.mode);
-  const inviteTeam = useTeam(repo, draft?.space ?? ops.space);
+  const inviteTeam = useTeam(repo, draft?.space ?? defaultSpace);
   const invite =
     draft?.repairNames ??
     boardRecipients(
@@ -105,15 +119,16 @@ export function Goals({ project, board, error, home, open, initialRoot, inspect,
       inviteTeam.cursor,
     );
   const [target, changeTarget] = useState<string>();
-  const previewModel = ops.selected ?? targetRoom?.model;
+  const previewModel = draft?.model ?? ops.selected ?? targetRoom?.model;
   const tools = useComposerTools({
     project,
     choices: {
       mode,
-      ...(!ops.auto && previewModel ? { model: previewModel } : {}),
+      ...((draft?.model || !ops.auto) && previewModel ? { model: previewModel } : {}),
     },
     change: (c) => {
       if (draft && c.mode !== mode && c.mode) edit({ ...draft, mode: c.mode });
+      else if (draft) edit({ ...draft, model: c.model });
       else save((old) => ({ ...old, auto: false, selected: c.model }));
     },
     prompt: "",
@@ -132,15 +147,16 @@ export function Goals({ project, board, error, home, open, initialRoot, inspect,
   const byKey = new Map<string, Task>();
   for (const t of board.tasks) {
     if (t.key.startsWith("peer-")) continue;
-    if (!tasks.has(t.root)) tasks.set(t.root, t);
+    if (t.workers.length) tasks.set(t.root, t);
     byKey.set(t.key, t);
   }
   const active = new Set(board.tasks.filter(activeTask).map((t) => t.root));
+  const latest = new Map(tasks);
   const issued = new Set(ops.tickets.map((t) => "issue-" + t.id));
   for (const t of board.tasks) if (issued.has(t.key.replace(/-\d+$/, ""))) tasks.delete(t.root);
   const cards: Card[] = ops.tickets.map((ticket) => {
     const first = byKey.get(ticketKey(ticket));
-    const task = first;
+    const task = first ? (latest.get(first.root) ?? first) : undefined;
     if (first) tasks.delete(first.root);
     const lane =
       task && active.has(task.root)
@@ -205,7 +221,7 @@ export function Goals({ project, board, error, home, open, initialRoot, inspect,
       )
       .map((c) => c.space),
   );
-  const auto = ops.auto && tools.available.length > 0;
+  const auto = !draft?.model && ops.auto && tools.available.length > 0;
   function log(choice: string, title: string, space = "", root = "", evidence?: unknown) {
     void request(repo, "decision", { choice, title, space, root, evidence }).catch(() =>
       toastManager.add({ type: "error", title: gt`Could not record this decision.` }),
@@ -227,7 +243,8 @@ export function Goals({ project, board, error, home, open, initialRoot, inspect,
       kind,
       status: "backlog",
       space:
-        proposal?.space ?? (kind === "work" || ops.space ? ops.space : (stewards?.id ?? "new")),
+        proposal?.space ??
+        (kind === "work" || defaultSpace ? defaultSpace : (stewards?.id ?? "new")),
       source: proposal?.id,
       goalId: ops.goalId,
       goal: ops.goal,
@@ -260,6 +277,7 @@ export function Goals({ project, board, error, home, open, initialRoot, inspect,
       );
       next = { ...next, space: id };
     }
+    if (ticket.space === "new") chooseRoom(next.space);
     const existing = ops.tickets.some((t) => t.id === ticket.id);
     save((old) => ({
       ...old,
@@ -275,18 +293,30 @@ export function Goals({ project, board, error, home, open, initialRoot, inspect,
       proposal: ticket.source,
     });
     edit(undefined);
+    if (next.status === "ready") see(next.id);
     show(0);
   }
   function repair(c: Card, original?: string) {
     if (c.task && active.has(c.task.root)) return;
-    const previous = c.ticket ?? {
-      id: randomUUID(),
-      title: c.title.split("\n")[0]!.slice(0, 100),
-      body: original ?? c.title,
-      space: c.space,
-      kind: "work" as const,
-      priority: false,
-    };
+    const requestText = (original || c.task?.title || c.title).trim();
+    const [title, ...lines] = requestText.split("\n");
+    const previous =
+      c.ticket && (!c.task || c.task.key === ticketKey(c.ticket))
+        ? c.ticket
+        : {
+            ...c.ticket,
+            id: c.ticket?.id ?? randomUUID(),
+            title: title || c.title,
+            body: lines.join("\n"),
+            goal: "",
+            mode:
+              c.task?.workers.find((w) => w.name === c.task?.lead)?.requestedMode ??
+              c.task?.workers[0]?.requestedMode,
+            model: rooms.find((r) => r.id === c.space)?.model,
+            space: c.space,
+            kind: "work" as const,
+            priority: false,
+          };
     const names = c.task?.workers
       .filter((w) => c.task?.missingPlan || needsRepair({ workers: [w] }))
       .map((w) => w.name)
@@ -479,10 +509,13 @@ export function Goals({ project, board, error, home, open, initialRoot, inspect,
           </div>
           <div className="flex flex-wrap items-center gap-x-4 gap-y-2 border-y py-2 text-xs">
             <select
-              value={ops.space}
+              value={defaultSpace}
               className="max-w-36 bg-background"
               aria-label={gt`Default swarm`}
-              onChange={(e) => save({ ...ops, space: e.target.value })}
+              onChange={(e) => {
+                chooseRoom(e.target.value);
+                save({ ...ops, space: e.target.value });
+              }}
             >
               {options}
             </select>
@@ -642,7 +675,7 @@ export function Goals({ project, board, error, home, open, initialRoot, inspect,
                             <T>Swarm paused</T>
                           </p>
                         )}
-                        {task?.missingPlan && index !== 3 && (
+                        {task?.missingPlan && !stoppedTask(task) && index !== 3 && (
                           <p className="text-warning">
                             <T>
                               The lead finished without posting a plan. Waiting agents did not
@@ -680,11 +713,13 @@ export function Goals({ project, board, error, home, open, initialRoot, inspect,
                                 ? working
                                   ? gt`${{ working }} / ${{ total: workers.length }} working`
                                   : gt`Queued`
-                                : failed && index !== 3
-                                  ? gt`Blocked`
-                                  : workers.length === 1
-                                    ? gt`1 agent`
-                                    : gt`${{ total: workers.length }} agents`}
+                                : stoppedTask(task) && index !== 3
+                                  ? labels.state("stopped")
+                                  : failed && index !== 3
+                                    ? gt`Blocked`
+                                    : workers.length === 1
+                                      ? gt`1 agent`
+                                      : gt`${{ total: workers.length }} agents`}
                             </span>
                           </div>
                         ) : (
@@ -1101,7 +1136,7 @@ export function Goals({ project, board, error, home, open, initialRoot, inspect,
                       {draft.space === "new"
                         ? gt`New Stewards swarm · 4 agents`
                         : invite.join(", ")}{" "}
-                      · {gt`New worktree for edits`}
+                      · {draft.planOnly ? gt`Plan only` : gt`New worktree for edits`}
                     </p>
                   )}
                   {invite.map((name) => {
@@ -1127,11 +1162,32 @@ export function Goals({ project, board, error, home, open, initialRoot, inspect,
                       </T>
                     </p>
                   )}
-                  <p>
-                    {auto
-                      ? tools.available.map((m) => m.model).join(" + ")
-                      : tools.selection?.model}
-                  </p>
+                  <div className="flex flex-wrap items-center gap-2">
+                    {tools.picker}
+                    {ops.auto &&
+                      (draft.model ? (
+                        <Button
+                          variant="ghost"
+                          size="xs"
+                          onClick={() => edit({ ...draft, model: undefined })}
+                        >
+                          <T>Use auto mix</T>
+                        </Button>
+                      ) : (
+                        <span>
+                          {gt`Auto mix`} · {tools.available.map((m) => m.model).join(" + ")}
+                        </span>
+                      ))}
+                    {draft.kind !== "dream" && (
+                      <label className="flex items-center gap-2">
+                        <Checkbox
+                          checked={!!draft.planOnly}
+                          onCheckedChange={(value) => edit({ ...draft, planOnly: value === true })}
+                        />
+                        <T>Plan only · No file edits</T>
+                      </label>
+                    )}
+                  </div>
                   {!tools.modeAllowed && (
                     <p className="text-warning">
                       <T>Choose an available permission mode.</T>
@@ -1139,12 +1195,10 @@ export function Goals({ project, board, error, home, open, initialRoot, inspect,
                   )}
                   {draft.kind === "setup" && (
                     <p>
-                      <T>Without a first commit, choose Supervised for plan-only setup.</T>
+                      <T>For a new repository without a commit, choose Plan only.</T>
                     </p>
                   )}
-                  <T>
-                    Home access is verified on the first agent read. A missing plan holds the team.
-                  </T>
+                  <T>The lead posts a plan on Home before teammates start.</T>
                 </div>
               </div>
             </DialogPanel>
@@ -1161,7 +1215,7 @@ export function Goals({ project, board, error, home, open, initialRoot, inspect,
                 onClick={() => commit({ ...draft, note: undefined, status: "ready" })}
               >
                 <Play />
-                <T>Queue issue</T>
+                {draft.retry ? gt`Retry task` : draft.after ? gt`Queue issue` : gt`Start task`}
               </Button>
             </DialogFooter>
           </DialogPopup>

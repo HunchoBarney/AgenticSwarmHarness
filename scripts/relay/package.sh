@@ -21,8 +21,17 @@ printf '87f84d2fcce6ddc3bada3373bb32fac216892310a6b7e8891f6f2cbe4090f26d  %s\n' 
 app="$stage/Relay"
 mkdir -p "$app/Runtime/client"
 tar -xzf "$runtime" --strip-components=1 --exclude='*/client' -C "$app/Runtime"
+# Keep the pinned platform libraries but run this revision's orchestration code.
+# The downloaded server executable would silently omit local fixes.
+(cd apps/server && node scripts/cli.ts build-exe --target darwin-arm64)
+install -m 755 apps/server/dist-exe/t3-darwin-arm64 "$app/Runtime/t3"
 # Preserve all runtime modules and licenses. Source maps are developer artifacts.
 cp -R apps/web/dist/. "$app/Runtime/client/"
+# Display the same build as the updater without changing the T3 protocol version.
+index="$app/Runtime/client/index.html"
+sed "s|<head>|<head><meta name=\"relay-build\" content=\"$build\">|" "$index" > "$stage/index.html"
+grep -Fq "name=\"relay-build\" content=\"$build\"" "$stage/index.html"
+mv "$stage/index.html" "$index"
 bash scripts/relay/package-swarm.sh "$app/Runtime/SwarmChat"
 find "$app/Runtime/client" -type f -name '*.map' -delete
 rm -rf "$app/Runtime/client/.vite"

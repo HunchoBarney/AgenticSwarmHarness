@@ -46,6 +46,8 @@ class RelayMap extends MapView {
   colors() {
     super.colors();
     this.legend.querySelector(".shapes")?.remove();
+    const grouping = this.legend.querySelector("select[data-colorby]");
+    if (grouping && grouping.options.length < 2) grouping.closest(".lh")?.remove();
     this.legend.querySelector(".hint").textContent = membership;
     this.main.querySelector('[data-mode="web"]').title = membership;
     this.main.querySelector('[data-mode="ring"]').title = membership;

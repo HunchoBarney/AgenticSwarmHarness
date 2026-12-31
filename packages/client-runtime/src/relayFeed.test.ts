@@ -384,6 +384,42 @@ it("wakes agents with a SwarmChat reference and requires a fresh read of the pub
   expect(readTask(prompt).request).toBe("SwarmChat #home · abcd:3");
 });
 
+it("delivers the canonical Home request and lead plan without requiring a terminal read", () => {
+  const board = {
+    root: "abcd:1",
+    id: "abcd:3",
+    command: "swarmchat",
+    invited: ["Maya", "Rowan"],
+    lead: "Maya",
+  };
+  const briefing = {
+    request: "Repair the menu",
+    original: "Check navigation",
+    recent: [{ author: "Karan", text: "Check phones too" }],
+  };
+  const prompt = (speaker: string, plan?: string) =>
+    taskPrompt(
+      { speaker, open: true, queue: [], remaining: 0 },
+      "stale client copy",
+      "",
+      undefined,
+      { ...board, briefing: { ...briefing, plan } },
+    );
+  const lead = prompt("Maya");
+  const worker = prompt("Rowan", "Rowan checks mobile");
+  expect(lead).toContain("Team plan abcd:3");
+  expect(worker).toContain("Home abcd:3");
+  expect(worker).toContain("Rowan checks mobile");
+  expect(worker).not.toContain("Team plan abcd:3");
+  for (const message of [lead, worker]) {
+    expect(message).toContain(briefing.request);
+    expect(message).toContain("Check phones too");
+    expect(message).not.toContain("stale client copy");
+    expect(message).not.toMatch(/swarmchat (?:home|brief|plan) /);
+    expect(readTask(message).request).toBe("SwarmChat #home · abcd:3");
+  }
+});
+
 it("gives one invited agent the plan and workers a shared briefing with direct peer access", () => {
   const invited = ["Rowan", "Maya", "Pixel"];
   const board = { root: "abcd:1", id: "abcd:3", command: "swarmchat", invited, lead: "Maya" };

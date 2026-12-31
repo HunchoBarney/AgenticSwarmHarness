@@ -4,6 +4,7 @@ import {
   Bookmark,
   ArrowUpRight,
   MessageCircle,
+  Play,
   PanelRightOpen,
   Square,
   UserRound,
@@ -20,7 +21,15 @@ import type {
   EnvironmentProject,
   EnvironmentThreadShell,
 } from "@t3tools/client-runtime/state/shell";
-import { assignmentLive, localScreenshot } from "@t3tools/client-runtime/relay-feed";
+import { changeOperations } from "./operations";
+import { useRunLabels } from "./RunLabels";
+import {
+  assignmentLive,
+  stoppedTask,
+  feedStatus,
+  needsRepair,
+  localScreenshot,
+} from "@t3tools/client-runtime/relay-feed";
 import { useAssetUrlState } from "../../assets/assetUrls";
 import { Button } from "../ui/button";
 import { toastManager } from "../ui/toast";
@@ -83,6 +92,15 @@ export function StopSwarm({
       variant="destructive"
       onClick={() => {
         if (!root && space !== undefined) team.freeze(true);
+        if (!root && space === undefined)
+          changeOperations(projectKey(project), (old) => ({
+            ...old,
+            continuous: false,
+            reflect: false,
+            tickets: old.tickets.map((t) =>
+              t.status === "ready" ? { ...t, status: "backlog", queuedAt: undefined } : t,
+            ),
+          }));
         void stopBoard(
           projectKey(project),
           root ? { root } : space === undefined ? {} : { space },
@@ -191,7 +209,7 @@ function Topic({
   project,
   threads,
   workers,
-  blocked,
+  task,
   directCount,
   messages,
   open,
@@ -203,7 +221,7 @@ function Topic({
 }: Omit<Base, "data"> &
   Actions & {
     workers: readonly Worker[];
-    blocked: boolean;
+    task: Snapshot["tasks"][number] | undefined;
     directCount: number;
     repositories: readonly string[] | undefined;
     messages: Message[];
@@ -217,6 +235,7 @@ function Topic({
     messages.length > 30 && !highlight ? messages.length - 21 : 0,
   );
   const [writing, write] = useState<string | null>(null);
+  const [continuing, setContinuing] = useState(false);
   const [usage, showUsage] = useState(false);
 
   const byId = new Map(threads.map((t) => [t.id, t]));
@@ -225,6 +244,24 @@ function Topic({
     thread: byId.get(worker.threadId),
   }));
   const active = peers.filter(({ worker }) => assignmentLive(worker));
+  const labels = useRunLabels();
+  const blocked = !!task && !!needsRepair(task) && !active.length;
+  const stuck =
+    task?.workers.find((w) => w.reason && !assignmentLive(w) && w.state !== "completed") ??
+    task?.workers.find((w) => needsRepair({ workers: [w] }));
+  const approval = active.find(({ thread }) => thread && feedStatus(thread) === "needs-you");
+  const busy = active.filter(({ worker }) => worker.state !== "queued");
+  const deferred = active.find(
+    ({ worker }) =>
+      worker.state === "queued" &&
+      worker.reason &&
+      worker.reason !== "capacity" &&
+      worker.reason !== "waiting_plan",
+  )?.worker;
+  const mismatch = task?.workers.find(
+    (w) => w.resolvedMode && w.requestedMode && w.resolvedMode !== w.requestedMode,
+  );
+  const stopped = task && stoppedTask(task);
   const root = messages[0]!.root;
   const rows = hidden ? [messages[0]!, ...messages.slice(1 + hidden)] : messages;
   const bookmarkKey = "board:" + projectKey(project) + "#" + root;
@@ -264,21 +301,82 @@ function Topic({
         </div>
       ))}
       <div className={styles["post-body"] + " ms-10"}>
+        {task && (
+          <div className="mt-2 flex flex-wrap items-center gap-x-2 gap-y-1 text-xs text-muted-foreground">
+            {approval ? (
+              <button
+                className="text-warning hover:underline"
+                onClick={() => open(approval.worker.threadId)}
+              >
+                {gt`${{ name: approval.worker.name }} needs you · Open thread`}
+              </button>
+            ) : active.length ? (
+              <>
+                {!!busy.length && (
+                  <span className="text-primary">{gt`${{ count: busy.length }} active`}</span>
+                )}
+                {active.length > busy.length && (
+                  <span>{gt`${{ count: active.length - busy.length }} queued`}</span>
+                )}
+                {deferred ? (
+                  <span className="text-warning">
+                    {deferred.name} · {labels.reason(deferred.reason)}
+                  </span>
+                ) : (
+                  task.lead &&
+                  !task.planId && (
+                    <span>{gt`Waiting for ${{ name: task.lead }} to post a plan`}</span>
+                  )
+                )}
+              </>
+            ) : stopped ? (
+              gt`Stopped`
+            ) : blocked ? (
+              <span className="line-clamp-2 break-words text-warning">
+                {stuck?.name ?? task.lead} ·{" "}
+                {stuck?.error ||
+                  labels.reason(stuck?.reason) ||
+                  (task.missingPlan ? labels.reason("missing_plan") : labels.state(stuck?.state))}
+              </span>
+            ) : (
+              gt`Turn ended`
+            )}
+            {mismatch && (
+              <span className="text-warning">
+                {mismatch.name} · {labels.mode(mismatch.requestedMode)} →{" "}
+                {labels.mode(mismatch.resolvedMode)}
+              </span>
+            )}
+          </div>
+        )}
         <footer>
           <button
-            aria-expanded={!!writing}
+            aria-expanded={!!writing && !continuing}
             aria-label={gt`Reply on Home`}
             onClick={() => {
-              write(writing ? null : (messages.at(-1)?.id ?? root));
+              setContinuing(false);
+              write(writing && !continuing ? null : (messages.at(-1)?.id ?? root));
             }}
           >
             <MessageCircle size={16} />
             <T>Reply</T> {messages.length - 1 || null}
           </button>
+          {task && !active.length && !blocked && (
+            <button
+              aria-expanded={!!writing && continuing}
+              onClick={() => {
+                setContinuing(true);
+                write(writing && continuing ? null : (messages.at(-1)?.id ?? root));
+              }}
+            >
+              <Play size={13} />
+              <T>Continue task</T>
+            </button>
+          )}
           {!!workers.length && (
             <button onClick={() => goal(root)}>
               <ArrowUpRight size={14} />
-              {blocked ? gt`Inspect blocker` : gt`Open goal`}
+              {blocked ? (stopped ? gt`Restart task` : gt`Review and retry`) : gt`Open goal`}
             </button>
           )}
           {!!linked.length && (
@@ -337,6 +435,8 @@ function Topic({
             </select>
           </label>
           <NewTask
+            key={continuing ? "task" : "comment"}
+            startAsTask={continuing}
             inline
             initialProject={projectKey(project)}
             projects={[project]}
@@ -345,8 +445,8 @@ function Topic({
               ...(messages[0]!.space ? { space: messages[0]!.space } : {}),
               ...(repositories ? { repositories } : {}),
               parent: writing,
-              peers: workers,
-              commentOnly: blocked,
+              peers: task?.workers ?? workers,
+              commentOnly: !!task?.missingPlan,
             }}
             assigned={() => {
               write(null);
@@ -374,11 +474,11 @@ export function BoardFeed({
     groups.delete(m.root);
     groups.set(m.root, rows);
   }
-  const missing = new Map<string, boolean>();
+  const latest = new Map<string, Snapshot["tasks"][number]>();
   const directs = new Map<string, number>();
   const peers = new Map<string, Map<string, Worker>>();
   for (const task of data.tasks) {
-    if (task.lead && !task.key.startsWith("peer-")) missing.set(task.root, !!task.missingPlan);
+    if (task.workers.length && !task.key.startsWith("peer-")) latest.set(task.root, task);
     if (task.directCount) directs.set(task.root, (directs.get(task.root) ?? 0) + task.directCount);
     const entries = peers.get(task.root) ?? new Map<string, Worker>();
     for (const w of task.workers) entries.set(w.name, w);
@@ -413,7 +513,7 @@ export function BoardFeed({
               {...props}
               messages={messages}
               workers={workers}
-              blocked={missing.get(root) ?? false}
+              task={latest.get(root)}
               directCount={directs.get(root) ?? 0}
             />
           );

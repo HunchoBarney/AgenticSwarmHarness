@@ -16,13 +16,22 @@ export function useTallEnoughToFold(enabled = true) {
   useLayoutEffect(() => {
     const content = ref.current;
     if (!enabled || !content) return;
-    // The observer reports after the browser's own layout and flushes before paint, so the first
-    // frame is already folded. Measuring here instead would force a layout mid-commit.
-    return observeResize(content, (entries) => {
-      const height = entries.at(-1)?.borderBoxSize[0]?.blockSize ?? content.offsetHeight;
+    // A fold resizes the containing virtual list row. Measure the initial fold before
+    // paint, and never change an observed ancestor inside a ResizeObserver callback.
+    let frame: number | undefined;
+    const measure = () => {
+      frame = undefined;
       const remPx = Number.parseFloat(getComputedStyle(document.documentElement).fontSize) || 16;
-      setTallEnough(height >= FOLDED_HEIGHT_REM * 2 * remPx);
+      setTallEnough(content.offsetHeight >= FOLDED_HEIGHT_REM * 2 * remPx);
+    };
+    measure();
+    const stop = observeResize(content, () => {
+      if (frame === undefined) frame = requestAnimationFrame(measure);
     });
+    return () => {
+      stop();
+      if (frame !== undefined) cancelAnimationFrame(frame);
+    };
   }, [enabled]);
   return { ref, tallEnough: enabled && tallEnough };
 }

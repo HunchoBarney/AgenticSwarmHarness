@@ -3,7 +3,12 @@ import { T, useGT } from "gt-react";
 import { ArrowUpRight, FileDiff, Square } from "lucide-react";
 import type { ThreadId } from "@t3tools/contracts/baseSchemas";
 import type { EnvironmentProject } from "@t3tools/client-runtime/state/shell";
-import { assignmentLive, assignmentState, needsRepair } from "@t3tools/client-runtime/relay-feed";
+import {
+  assignmentLive,
+  assignmentState,
+  needsRepair,
+  stoppedTask,
+} from "@t3tools/client-runtime/relay-feed";
 import { useQuietThreadShells } from "../../state/entities";
 import { Button } from "../ui/button";
 import {
@@ -84,9 +89,7 @@ export function GoalDetail({
       "",
   );
   const [count, limit] = useState(4);
-  const peers = Array.from(
-    new Map(history.flatMap((t) => t.workers.map((w) => [w.name, w] as const))).values(),
-  );
+  const peers = task?.workers ?? [];
   return (
     <Dialog
       open
@@ -104,15 +107,17 @@ export function GoalDetail({
             <strong className={blocked ? "text-warning" : "text-foreground"}>
               {card.lane === 3
                 ? gt`Done`
-                : blocked
-                  ? gt`Blocked`
-                  : card.lane === 1
-                    ? live
-                      ? gt`In progress`
-                      : gt`Queued`
-                    : card.lane === 2
-                      ? gt`Review`
-                      : gt`Backlog`}
+                : task && stoppedTask(task)
+                  ? labels.state("stopped")
+                  : blocked
+                    ? gt`Blocked`
+                    : card.lane === 1
+                      ? live
+                        ? gt`In progress`
+                        : gt`Queued`
+                      : card.lane === 2
+                        ? gt`Review`
+                        : gt`Backlog`}
             </strong>
             {ticket?.goal && <span className="truncate">{ticket.goal}</span>}
             {root && (
@@ -156,11 +161,13 @@ export function GoalDetail({
                   {history.map((t, i) => (
                     <option key={t.key} value={t.key}>
                       {i + 1} · {new Date(t.at).toLocaleString()} · {t.workers.length} ·{" "}
-                      {needsRepair(t)
-                        ? gt`Blocked`
-                        : t.workers.some(assignmentLive)
-                          ? gt`In progress`
-                          : gt`Review`}
+                      {stoppedTask(t)
+                        ? labels.state("stopped")
+                        : needsRepair(t)
+                          ? gt`Blocked`
+                          : t.workers.some(assignmentLive)
+                            ? gt`In progress`
+                            : gt`Review`}
                     </option>
                   ))}
                 </select>
@@ -176,9 +183,11 @@ export function GoalDetail({
                     <span className={selected.planId ? "text-success" : "text-warning"}>
                       {selected.planId
                         ? gt`Plan published`
-                        : selected.missingPlan
-                          ? gt`Missing plan`
-                          : gt`Waiting for the lead’s plan.`}
+                        : stoppedTask(selected)
+                          ? gt`Stopped`
+                          : selected.missingPlan
+                            ? gt`Missing plan`
+                            : gt`Waiting for the lead’s plan.`}
                     </span>
                   )}
                   <span className="ms-auto">
@@ -258,7 +267,7 @@ export function GoalDetail({
                             </Button>
                           </div>
                         </div>
-                        {(w.reason || w.error) && (
+                        {!stoppedTask(selected) && (w.reason || w.error) && (
                           <p className="mt-1 break-words text-muted-foreground">
                             {labels.reason(w.reason)} {w.error}
                           </p>
@@ -324,11 +333,11 @@ export function GoalDetail({
         <DialogFooter>
           {ticket && !task && (
             <Button variant="outline" onClick={edit}>
-              <T>Edit</T>
+              {ticket.status === "backlog" ? gt`Review and start` : gt`Edit`}
             </Button>
           )}
           {blocked && !live && card.lane === 2 && (
-            <Button onClick={() => repair(updates.find((m) => m.id === root)?.text)}>
+            <Button onClick={() => repair(updates.find((m) => m.id === (task?.id ?? root))?.text)}>
               <T>Retry</T>
             </Button>
           )}

@@ -716,6 +716,7 @@ class Home:
                 self.db.execute("DELETE FROM inbox WHERE thread=?", (thread,))
             if worker.get("state") in TERMINAL or worker.get("state") == "stopping":
                 continue
+            worker["stopRequested"] = True
             ops.record(self.db, "Karan", "stop", task["root"], thread, worker["name"],
                        dict(attempt=task["key"], message=worker["messageId"], run=worker.get("run")))
             if worker.get("state") == "queued":
@@ -803,6 +804,88 @@ class Home:
             raise
         return {"root": task["root"], "id": post, "folder": self.folder.name}
 
+    def briefing(self, req):
+        # The app delivers only this admitted worker’s public assignment. Opening
+        # the UI, preparing a turn or delivering the text is not an agent read.
+        task = self.links[req["key"]]
+        worker = next((w for w in task["workers"] if w["messageId"] == req["messageId"]), None)
+        if not worker or worker["state"] != "starting" or worker["threadId"] != req["threadId"]:
+            return None
+        member = worker["name"].lower()
+        post = task["id"]
+        if not self.db.execute("""
+            SELECT 1 FROM board_reads b JOIN cursors c ON c.thread=b.thread
+            WHERE b.post=? AND b.member=? AND b.message=? AND b.active AND NOT c.stopped
+        """, (post, member, req["messageId"])).fetchone():
+            return None
+        def fetch(mid):
+            return api.read(self.store, member, {"id": mid, "peek": True})["messages"][0]
+
+        message = fetch(post)
+        if message["from"] != HUMAN or not message["text"].strip():
+            return None
+        packet = {"request": message["text"]}
+        lead = task.get("lead")
+        if lead and lead != worker["name"]:
+            plan = self.plan(task)
+            if not plan:
+                return None
+            published = fetch(plan)
+            if published["from"] != lead.lower() or published.get("reply_to") != post:
+                return None
+            packet["plan"] = published["text"]
+        if task["root"] != post:
+            packet["original"] = fetch(task["root"])["text"]
+        self.collect()
+        omit = {post, task["root"], self.plan(task)}
+        context = [self.rows[mid] for mid in self.topics.get(task["root"], {}) if mid not in omit]
+        packet["recent"] = [dict(author=m["author"], text=m["text"][:1200]) for m in context[-6:]]
+        worker["briefed"] = True
+        self.save(task)
+        return packet
+
+    def accept_reply(self, task, worker, req):
+        # Only a completed assistant message on the matched T3 run may
+        # acknowledge an in-app briefing. Keep the CLI read/plan path intact.
+        if (not worker.get("briefed") or worker.get("state") not in ("starting", "running")
+                or req.get("threadId") != worker["threadId"]):
+            return False
+        post = task["id"]
+        header, _, body = req["text"].strip().partition("\n")
+        header, body = header.strip(), body.strip()
+        planning = header == "Team plan " + post
+        if not planning and header != "Home " + post:
+            return False
+        if planning and (worker["name"] != task.get("lead") or not body):
+            return False
+        member, thread = worker["name"].lower(), worker["threadId"]
+        active = self.db.execute("""
+            SELECT 1 FROM board_reads b JOIN cursors c ON c.thread=b.thread
+            WHERE b.post=? AND b.member=? AND b.message=? AND b.active AND NOT c.stopped
+        """, (post, member, worker["messageId"])).fetchone()
+        if not active:
+            return False
+        at = datetime.now(timezone.utc).isoformat(timespec="milliseconds")
+        evidence = dict(attempt=task["key"], post=post, message=worker["messageId"],
+                        source=req["source"], channel="relay")
+        if self.db.execute("""
+            UPDATE board_reads SET read_at=?, error=NULL
+            WHERE post=? AND member=? AND active AND read_at IS NULL
+        """, (at, post, member)).rowcount:
+            self.db.execute("INSERT OR IGNORE INTO receipts VALUES (?,?)", (post, member))
+            ops.record(self.db, member, "board_read", task["root"], thread,
+                       evidence=dict(evidence, readAt=at))
+        if planning and not self.plan(task):
+            # Publish first. The durable outbox reuses this exact post after a restart.
+            published = self.publish("model/" + req["source"], member, PLAN + body, post)
+            if self.db.execute("""
+                UPDATE teams SET plan=? WHERE post=? AND lead=? AND plan IS NULL
+            """, (published["id"], post, member)).rowcount:
+                ops.record(self.db, member, "plan", task["root"], thread, published["id"], evidence)
+        elif body:
+            self.publish("model/" + req["source"], member, body, task["root"])
+        return True
+
     def handle(self, req):
         # Pausing a profile blocks new work, without revoking the channel
         # membership of a writer while its current task is still running.
@@ -821,6 +904,8 @@ class Home:
                 self.db.rollback()
                 self.load()
                 raise
+        if op == "briefing":
+            return self.briefing(req)
         if op == "extend":
             return self.extend(req)
         if op in ("review", "apply", "undo"):
@@ -954,8 +1039,9 @@ class Home:
         worker = next(w for w in task["workers"] if w["messageId"] == req["messageId"])
         sent = worker.setdefault("sent", [])
         if not task.get("private") and req["source"] not in sent and req["text"].strip():
-            self.publish("model/" + req["source"], worker["name"].lower(), req["text"],
-                         task["root"], int(task["id"].split(":")[1]))
+            if not self.accept_reply(task, worker, req):
+                self.publish("model/" + req["source"], worker["name"].lower(), req["text"],
+                             task["root"], int(task["id"].split(":")[1]))
             sent.append(req["source"])
             self.save(task)
         return True
@@ -1239,6 +1325,10 @@ def dispatch(rooms, req):
         room, space = selected[sid]
         scoped = dict(req, agents=space["agents"], draining=space.get("draining", []),
                       limits=space.get("limits", {}))
+        # A revision supplied for the combined board cannot validate a single
+        # room, even if the client previously had just General open.
+        if op == "read" and len(selected) > 1:
+            scoped.pop("revision", None)
         if "parallel" in space:
             scoped["parallel"] = space["parallel"]
         if op in ("admit", "check"):
@@ -1259,13 +1349,17 @@ def dispatch(rooms, req):
             result["activity"] = []
         if req.get("drafts"):
             result["drafts"]=[]
+        revisions = []
         for sid in selected:
             page = send(sid)
+            revisions.append((sid, page["revision"]))
             for field in ("messages", "tasks", "activity", "drafts"):
                 if field in result:
                     result[field].extend(dict(item, space=sid) for item in page.get(field, []))
             result["mentions"].extend(page["mentions"])
             result["more"] |= page["more"]
+        # The first read can sync new members. Cache the versions we actually served.
+        result["revision"] = json.dumps(revisions)
         for field in ("messages", "tasks", "activity"):
             if field in result:
                 result[field].sort(key=lambda item: item["at"])

@@ -39,77 +39,78 @@ export function SubscriptionUsage({ project, threads }: Pick<Props, "project" | 
   const sources = useServerConfigs().get(environmentId)?.usageLimitSources ?? [];
   const showUsed = useClientSettings((settings) => settings.usageLimitsShowUsed);
   return (
-    <details className="group/subscription border-b border-border px-1">
-      <summary className="cursor-pointer px-3 py-3 text-xs">
-        <span className="font-medium">
-          <T>Usage limits</T>
-        </span>
-        {providers
-          .filter((p) => p.enabled && p.usageLimits?.windows.length)
-          .map((p) => {
-            const window =
-              p.usageLimits?.windows.find((w) => w.kind === "weekly" && !w.modelIds?.length) ??
-              p.usageLimits?.windows[0];
-            if (!window) return null;
-            return (
-              <span
-                className="ms-3 inline-flex items-center gap-1 text-muted-foreground"
-                key={p.instanceId}
-                aria-label={window.label}
-              >
-                {p.driver === "claudeAgent"
-                  ? "Claude"
-                  : p.driver === "codex"
-                    ? "Codex"
-                    : p.instanceId}
-                <strong className="font-mono font-normal text-foreground">
-                  {Math.round(showUsed ? window.usedPercent : 100 - window.usedPercent)}%
-                </strong>
-                {showUsed
-                  ? gt({ context: "consumed usage" })`Used`
-                  : gt({ context: "remaining usage" })`Left`}
-              </span>
-            );
-          })}
-      </summary>
-      <div className="flex items-center gap-1 px-4 pt-3">
-        <Link
-          to="/usage"
-          onClick={openUsageLimits}
-          className="flex items-center gap-1 text-sm font-semibold hover:underline"
-        >
-          <T>Usage limits</T>
-          <ArrowUpRight className="size-3.5 text-muted-foreground" />
-        </Link>
-        <span className="ms-auto hidden text-xs text-muted-foreground group-has-[[data-limit-window]]/subscription:block">
+    <div className="relative border-b border-border">
+      <details className="group/subscription px-1">
+        <summary className="cursor-pointer py-3 ps-3 pe-10 text-xs">
+          <span className="font-medium">
+            <T>Usage limits</T>
+          </span>
+          {providers
+            .filter((p) => p.enabled && p.usageLimits?.windows.length)
+            .map((p) => {
+              const window =
+                p.usageLimits?.windows.find((w) => w.kind === "weekly" && !w.modelIds?.length) ??
+                p.usageLimits?.windows[0];
+              if (!window) return null;
+              return (
+                <span
+                  className="ms-3 inline-flex items-center gap-1 text-muted-foreground"
+                  key={p.instanceId}
+                  aria-label={window.label}
+                >
+                  {p.driver === "claudeAgent"
+                    ? "Claude"
+                    : p.driver === "codex"
+                      ? "Codex"
+                      : p.instanceId}
+                  <strong className="font-mono font-normal text-foreground">
+                    {Math.round(showUsed ? window.usedPercent : 100 - window.usedPercent)}%
+                  </strong>
+                  {showUsed
+                    ? gt({ context: "consumed usage" })`Used`
+                    : gt({ context: "remaining usage" })`Left`}
+                </span>
+              );
+            })}
+        </summary>
+        <div className="hidden px-4 pb-1 text-end text-xs text-muted-foreground group-has-[[data-limit-window]]/subscription:block">
           <T>Resets in</T> ·{" "}
           {showUsed
             ? gt({ context: "consumed usage" })`Used`
             : gt({ context: "remaining usage" })`Left`}
-        </span>
-      </div>
-      <div>
-        {providers
-          .filter((p) => p.enabled && (p.usageLimits || sources.length))
-          .map((provider) => (
-            <ThreadDetailsUsage
-              key={provider.instanceId}
-              overview
-              environmentId={environmentId}
-              providerInstanceId={provider.instanceId}
-              cwd={workspaceRoot}
-              sources={sources}
-              model={
-                threads.find((t) => t.providerInstanceId === provider.instanceId)?.modelSelection
-                  .model ?? null
-              }
-            />
-          ))}
-        <p className="hidden px-4 pt-1.5 pb-1 text-xs text-muted-foreground only:block">
-          <T>Usage unavailable</T>
-        </p>
-      </div>
-    </details>
+        </div>
+        <div>
+          {providers
+            .filter((p) => p.enabled && (p.usageLimits || sources.length))
+            .map((provider) => (
+              <ThreadDetailsUsage
+                key={provider.instanceId}
+                overview
+                environmentId={environmentId}
+                providerInstanceId={provider.instanceId}
+                cwd={workspaceRoot}
+                sources={sources}
+                model={
+                  threads.find((t) => t.providerInstanceId === provider.instanceId)?.modelSelection
+                    .model ?? null
+                }
+              />
+            ))}
+          <p className="hidden px-4 pt-1.5 pb-1 text-xs text-muted-foreground only:block">
+            <T>Usage unavailable</T>
+          </p>
+        </div>
+      </details>
+      <Link
+        to="/usage"
+        aria-label={gt`Usage limits`}
+        title={gt`Usage limits`}
+        onClick={openUsageLimits}
+        className="absolute end-2 top-1.5 flex size-7 items-center justify-center rounded-md text-muted-foreground hover:bg-accent hover:text-foreground"
+      >
+        <ArrowUpRight className="size-3.5" />
+      </Link>
+    </div>
   );
 }
 

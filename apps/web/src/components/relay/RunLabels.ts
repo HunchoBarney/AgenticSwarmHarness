@@ -29,7 +29,7 @@ export function useRunLabels() {
     capacity: gt`Waiting for an available slot.`,
     waiting_plan: gt`Waiting for the lead’s plan.`,
     missing_plan: gt`The lead did not publish a plan.`,
-    read_unconfirmed: gt`No confirmed Home read. Check the agent thread and access.`,
+    read_unconfirmed: gt`The agent didn’t confirm the Home post. Retry to resend it.`,
     read_denied: gt`SwarmChat access denied. Review permissions before retrying.`,
     read_unreachable: gt`SwarmChat unreachable. Check the local connection.`,
     no_provider: gt`Sign in under Providers. Checking every 15 seconds.`,

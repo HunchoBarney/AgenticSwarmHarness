@@ -70,8 +70,8 @@ import { Post } from "./Post";
 import type { ThreadId } from "@t3tools/contracts/baseSchemas";
 import { RelayMessages } from "../chat/relayMessages";
 import { RelayThread } from "./RelayThread";
-import { useOperations, ticketKey } from "./operations";
-import { hasBoard, useBoard } from "./Swarm";
+import { useOperations, ticketKey, type Operations } from "./operations";
+import { hasBoard, useBoard, type Snapshot } from "./Swarm";
 import { BoardFeed, StopSwarm } from "./BoardFeed";
 import { ProjectMenu, ProjectSettings } from "./Projects";
 import { RoomEditor, RoomsBar } from "./SwarmRooms";
@@ -116,7 +116,7 @@ export function RelayHome() {
   const repo = current ? projectKey(current) : "";
   const [space, chooseSpace] = useLocalStorage("relay.active-swarm.v1." + repo, "", Schema.String);
   const team = useTeam(repo, space);
-  const [operations] = useOperations(repo);
+  const [operations, saveOperations] = useOperations(repo);
   const accepted = new Set([
     ...operations.accepted,
     ...operations.tickets.filter((t) => t.status === "done").map(ticketKey),
@@ -680,6 +680,17 @@ export function RelayHome() {
                         : styles["timeline-inner"]
                     }
                   >
+                    {home && !focused && current && (
+                      <QueueStatus
+                        operations={operations}
+                        board={source.data}
+                        space={space}
+                        goals={openGoal}
+                        toggle={() =>
+                          saveOperations((old) => ({ ...old, continuous: !old.continuous }))
+                        }
+                      />
+                    )}
                     <div hidden={!home || !!focused}>
                       <NewTask
                         inline
@@ -762,6 +773,7 @@ export function RelayHome() {
                     {view === "Goals" && current && (
                       <Goals
                         key={repo}
+                        activeSpace={space}
                         project={current}
                         board={source.data}
                         error={source.error}
@@ -912,7 +924,11 @@ export function RelayHome() {
                 project={current}
                 room={editor.room}
                 team={team}
-                select={switchRoom}
+                select={(id) => {
+                  chooseSpace(id);
+                  setComposer(null);
+                  show(editor.room ? view : "Home");
+                }}
                 close={() => edit(null)}
               />
             )}
@@ -941,5 +957,72 @@ export function RelayHome() {
         </SidebarInset>
       </RelayMessages>
     </TeamContext>
+  );
+}
+
+function QueueStatus({
+  operations,
+  board,
+  space,
+  goals,
+  toggle,
+}: {
+  operations: Operations;
+  board: Snapshot;
+  space: string;
+  goals: (id: string) => void;
+  toggle: () => void;
+}) {
+  const gt = useGT();
+  const team = use(TeamContext);
+  const queued = operations.tickets.filter((t) => !space || t.space === space);
+  const backlog = operations.tickets.filter((t) => t.status === "backlog").length;
+  const pending =
+    queued.find((t) => t.status === "blocked") ??
+    queued.find(
+      (t) => t.status === "ready" && !board.tasks.some((job) => job.key === ticketKey(t)),
+    );
+  if (!pending && !operations.continuous && !backlog) return null;
+  const room = pending && team.rooms.find((r) => r.id === pending.space);
+  const wait =
+    pending?.note ||
+    (room?.paused
+      ? gt`Assignments paused`
+      : room?.archived
+        ? gt`Swarm archived`
+        : pending?.after &&
+            !operations.tickets.some((t) => t.id === pending.after && t.status === "done")
+          ? gt`Waiting for a dependency`
+          : "");
+  return (
+    <div className="flex flex-wrap items-center gap-2 border-b border-border px-4 py-2 text-xs">
+      {pending && (
+        <button
+          type="button"
+          className="min-w-0 flex-1 text-start hover:underline"
+          onClick={() => goals(pending.id)}
+        >
+          <strong className={wait ? "text-warning" : "text-primary"}>
+            {wait ? gt`Waiting` : gt`Queued`}
+          </strong>
+          <span className="ms-2">{pending.title}</span>
+          {wait && <span className="mt-1 block break-words">{wait}</span>}
+          <span className="ms-2 text-primary">
+            {pending.note ? gt`Review and retry` : gt`Open goal`}
+          </span>
+        </button>
+      )}
+      {(operations.continuous || backlog > 0) && (
+        <div className="flex flex-wrap items-center gap-1 text-muted-foreground">
+          <Button variant="ghost" size="xs" onClick={() => goals("")}>
+            {operations.continuous ? gt`Auto-run on` : gt`Auto-run off`} · {gt`Project backlog`}{" "}
+            {backlog}
+          </Button>
+          <Button variant="outline" size="xs" onClick={toggle}>
+            {operations.continuous ? gt`Pause backlog` : gt`Run backlog`}
+          </Button>
+        </div>
+      )}
+    </div>
   );
 }

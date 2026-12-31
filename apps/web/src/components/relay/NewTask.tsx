@@ -38,7 +38,7 @@ import { Dialog, DialogHeader, DialogPanel, DialogPopup, DialogTitle } from "../
 import { Menu, MenuPopup, MenuItem, MenuTrigger, MenuSeparator } from "../ui/menu";
 import { Popover, PopoverTrigger, PopoverPopup } from "../ui/popover";
 import { Input } from "../ui/input";
-import { type Choices, useComposerChoices, useComposerTools } from "./ComposerTools";
+import { type Choices, useComposerTools } from "./ComposerTools";
 import {
   isProviderSendTurnSupportedImageMimeType,
   getProviderAttachmentLimitError,
@@ -175,6 +175,7 @@ export function NewTask({
   initialAgent,
   initialText = "",
   initialChoices,
+  startAsTask = false,
   inline = false,
   close,
   assigned,
@@ -187,6 +188,7 @@ export function NewTask({
   initialAgent?: RelayAgent;
   initialText?: string;
   initialChoices?: Choices;
+  startAsTask?: boolean;
   inline?: boolean;
   close?: () => void;
   assigned: (key: string) => void;
@@ -207,17 +209,24 @@ export function NewTask({
   const [temporary, setTemporary] = useState(defaultPrompt);
   const prompt = inline && !reply?.target ? stored : temporary;
   const setPrompt = inline && !reply?.target ? saveDraft : setTemporary;
-  const [comment, setComment] = useState(!!reply && !reply.target);
+  const [commentSelected, setComment] = useState(!!reply && !reply.target && !startAsTask);
+  const comment = commentSelected || !!reply?.commentOnly;
   const threads = useQuietThreadShells();
   const fileInput = useRef<HTMLInputElement>(null);
   const [images, setImages] = useState<UploadChatImageAttachment[]>([]);
   const [preparing, setPreparing] = useState(false);
-  const [overrides, change] = useComposerChoices(initialChoices);
   const selectedRoom = reply?.space ?? (selected === initialProject ? space : "");
   const projectTeam = useTeam(selected, selectedRoom);
   const rooms = liveRooms(projectTeam.rooms);
   const route = resolveSwarmAddress(solo || comment ? "" : prompt, rooms, selectedRoom, !!reply);
   const team = useTeam(selected, route.id);
+  const scope = selected + "/" + route.id;
+  const [custom, setCustom] = useState<{ scope: string; values: Choices }>({
+    scope,
+    values: initialChoices ?? {},
+  });
+  const overrides = custom.scope === scope ? custom.values : {};
+  const change = (values: Choices) => setCustom({ scope, values });
   const choices: Choices = {
     ...(!solo && team.room.model ? { model: team.room.model } : {}),
     ...(!solo && team.room.mode ? { mode: team.room.mode } : {}),
@@ -233,7 +242,6 @@ export function NewTask({
   const suggestions = reply
     ? team.agents
     : rooms.flatMap((r) => r.members.filter((m) => r.agents.includes(m.name)));
-  const scope = selected + "/" + route.id;
   const paused =
     !solo &&
     !comment &&
@@ -301,7 +309,11 @@ export function NewTask({
   const repositories = candidates?.length ? paths : undefined;
   const requiresSelection = !!candidates?.length && !paths.length;
   const sharedPlan =
-    separate && plan && !checkout?.isRepo && tracked.choices !== null && !candidates?.length;
+    separate &&
+    plan &&
+    (!checkout?.isRepo || !checkout.headSha) &&
+    tracked.choices !== null &&
+    !candidates?.length;
   const worktree = !sharedPlan && (isolated || separate || !!(preset && repositories?.length));
   const tools = useComposerTools({
     project,
@@ -314,6 +326,9 @@ export function NewTask({
   });
   const { provider, selection, mode, modeAllowed } = tools;
   const runLabels = useRunLabels();
+  const capped = team.agents.filter(
+    (agent) => invited.includes(agent.name) && agent.mode && isRuntimeModeAbove(mode, agent.mode),
+  );
   const [balance, setBalance] = useLocalStorage("relay.mixed.v1." + scope, true, Schema.Boolean);
   const canMix =
     !solo &&
@@ -362,14 +377,17 @@ export function NewTask({
       setError(gt`Home requires a local project. Use Messages for a remote conversation.`);
       return;
     }
-    if (comment && !solo && hasBoard()) {
+    if (comment && !solo) {
+      if (!hasBoard()) {
+        setError(gt`SwarmChat unavailable`);
+        return;
+      }
       if (busy.current || !project || !prompt.trim()) return;
       busy.current = true;
       setSending(true);
       try {
         await postComment(projectKey(project), prompt, reply, route.id);
         setPrompt("");
-        setComment(false);
         assigned(projectKey(project));
       } catch {
         setError(gt`Could not send. Your draft is still here.`);
@@ -410,10 +428,12 @@ export function NewTask({
         setSending(false);
         return;
       }
-      if (worktree && !checkout?.isRepo && !repositories?.length) {
+      if (worktree && (!checkout?.isRepo || !checkout.headSha) && !repositories?.length) {
         busy.current = false;
         setSending(false);
-        setError(gt`Choose a Git repository for parallel edits, or use Plan for shared research.`);
+        setError(
+          gt`Parallel edits need a Git repository with a first commit. Choose Plan to inspect the files without editing.`,
+        );
         return;
       }
       const location: RelayCheckout = {
@@ -444,7 +464,7 @@ export function NewTask({
           reply: reply
             ? {
                 ...reply,
-                keepSettings: false,
+                keepSettings: !overrides.model,
               }
             : undefined,
         });
@@ -546,6 +566,7 @@ export function NewTask({
               <div className={composerMainSurfaceClassName(styles["composer-box"])}>
                 <MentionInput
                   ref={input}
+                  autoFocus={startAsTask}
                   mentions={!solo}
                   suggestions={[...aliases, ...suggestions]}
                   aria-label={
@@ -557,13 +578,15 @@ export function NewTask({
                   placeholder={
                     comment
                       ? gt`Post a comment without starting work`
-                      : solo
-                        ? gt`Ask anything`
-                        : team.room.id
-                          ? gt`Message ${{ name: team.room.name }}`
-                          : team.agents.length === 1 && team.rooms.length === 1
-                            ? gt`Ask anything`
-                            : gt`Ask the team or @mention an agent`
+                      : reply && !reply.target
+                        ? gt`What should the team do next?`
+                        : solo
+                          ? gt`Ask anything`
+                          : team.room.id
+                            ? gt`Message ${{ name: team.room.name }}`
+                            : team.agents.length === 1 && team.rooms.length === 1
+                              ? gt`Ask anything`
+                              : gt`Ask the team or @mention an agent`
                   }
                   onValue={setPrompt}
                   onPaste={(e) => {
@@ -598,6 +621,11 @@ export function NewTask({
                 <footer>
                   {!solo && hasBoard() && (
                     <ComposerControl
+                      title={
+                        comment
+                          ? gt`Switch to task to start work`
+                          : gt`Switch to comment without starting work`
+                      }
                       aria-pressed={comment}
                       disabled={!!images.length || !!reply?.commentOnly}
                       onClick={() => {
@@ -695,7 +723,7 @@ export function NewTask({
                   )}
                   {!comment && online && !mixed && tools.picker}
                   {comment ? (
-                    <Button type="submit" disabled={!prompt.trim()} size="sm">
+                    <Button type="submit" disabled={sending || !prompt.trim()} size="sm">
                       <T>Post</T>
                     </Button>
                   ) : project ? (
@@ -857,14 +885,7 @@ export function NewTask({
                       </div>
                     );
                   })}
-                  {modeAllowed && mode !== (team.room.mode ?? "approval-required") && (
-                    <Button
-                      type="button"
-                      size="xs"
-                      variant="outline"
-                      onClick={() => team.defaultAccess(mode)}
-                    >{gt`Use ${{ access: runLabels.mode(mode) }} as swarm default`}</Button>
-                  )}
+
                   {reply && (
                     <p>
                       <T>Sending as a task can start new provider runs.</T>
@@ -872,6 +893,22 @@ export function NewTask({
                   )}
                 </div>
               </details>
+            )}
+            {!comment && modeAllowed && mode !== (team.room.mode ?? "approval-required") && (
+              <Button
+                type="button"
+                size="xs"
+                variant="outline"
+                onClick={() => team.defaultAccess(mode)}
+              >
+                {gt`Use ${{ access: runLabels.mode(mode) }} as swarm default`}
+              </Button>
+            )}
+            {!comment && capped.length > 0 && (
+              <span className="basis-full text-warning">
+                {gt`Agent limits apply`} ·{" "}
+                {capped.map((a) => a.name + " (" + runLabels.mode(a.mode) + ")").join(", ")}
+              </span>
             )}
             {reply?.commentOnly && (
               <span className="text-warning">
